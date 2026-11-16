@@ -4,7 +4,7 @@ Voice Agent Platform — Restaurant Tool Presets
 The seven restaurant tools, as data. These used to be two hand-written halves
 that had to be kept in step: a JSON schema in tool_definitions.py and a Python
 handler in action_router.py. They are now one record each, seeded into
-tenant_tools when a account is created, and editable from the dashboard
+tenant_tools when an account is created, and editable from the dashboard
 afterwards.
 
 Each preset is the exact behaviour the hardcoded handlers had, so seeding a
@@ -49,7 +49,7 @@ PRESETS: list[dict[str, Any]] = [
     # Fetched ONCE at call connect by the platform (not by the LLM) to build the
     # opening line — see INTERNAL_TOOL_NAMES below and build_initial_greeting in
     # livekit_agent.py. Seeded like any other tool so each account can repoint its
-    # path/query at their own API, or edit it, from the dashboard. A account whose
+    # path/query at their own API, or edit it, from the dashboard. An account whose
     # API has no such endpoint simply gets the plain welcome (the fetch fails
     # soft), so the greeting data is opt-in by virtue of the endpoint existing.
     {
@@ -341,8 +341,8 @@ PRESET_MAP: dict[str, dict[str, Any]] = {p["name"]: p for p in PRESETS}
 # What a newly created account is seeded with.
 DEFAULT_PRESET_NAMES: tuple[str, ...] = tuple(p["name"] for p in PRESETS)
 
-# Specs for the presets, used as the fallback when a account has no tool rows at
-# all — a account created before this table existed, or one whose seeding failed,
+# Specs for the presets, used as the fallback when an account has no tool rows at
+# all — an account created before this table existed, or one whose seeding failed,
 # should still be able to take orders.
 PRESET_SPECS: list[ToolSpec] = [ToolSpec.from_dict(p) for p in PRESETS]
 

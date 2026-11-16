@@ -1,7 +1,7 @@
 """
 Voice Agent Platform — Tool Registry
 
-The one place that reads and writes a account's function tools. Everything that
+The one place that reads and writes an account's function tools. Everything that
 needs to know what the agent can do — the DeepSeek loop, the LiveKit worker,
 the dashboard — comes through here.
 
@@ -15,12 +15,12 @@ call rather than five minutes later.
 
 Two deliberate behaviours:
 
-  * A account with no tool rows at all falls back to the built-in presets.
+  * An account with no tool rows at all falls back to the built-in presets.
     That covers accounts created before this table existed and any seeding that
     failed, and it means a missing row can never leave an agent unable to take
     an order.
 
-  * A account whose rows all happen to be disabled gets no tools, and that is
+  * An account whose rows all happen to be disabled gets no tools, and that is
     honoured. Disabling every tool is a thing someone may genuinely want, and
     silently re-enabling the presets would make the dashboard a lie.
 """
@@ -68,7 +68,7 @@ class ToolConflictError(Exception):
 
 
 class ToolRegistry:
-    """Reads and writes the tools a account's agent can call."""
+    """Reads and writes the tools an account's agent can call."""
 
     def __init__(self, db: AsyncSession, redis: Redis | None = None):
         self.db = db
@@ -80,7 +80,7 @@ class ToolRegistry:
 
     async def load_specs(self, account_id: UUID | str) -> list[ToolSpec]:
         """
-        The enabled tools for a account, as plain specs.
+        The enabled tools for an account, as plain specs.
 
         Called once per conversation turn on the REST path and once per room on
         the LiveKit path, so it reads from Redis when it can.
@@ -113,7 +113,7 @@ class ToolRegistry:
     async def list_tools(
         self, account_id: UUID | str, include_disabled: bool = True
     ) -> list[TenantTool]:
-        """All of a account's tools, in dashboard order."""
+        """All of an account's tools, in dashboard order."""
         rows = await self._fetch_rows(str(account_id))
         if not include_disabled:
             rows = [r for r in rows if r.is_enabled]
@@ -244,7 +244,7 @@ class ToolRegistry:
 
         Idempotent, so it is safe to call on account creation and again later
         from the dashboard. `commit=False` lets a caller fold the seeding into
-        its own transaction — account creation does this, so a account and its
+        its own transaction — account creation does this, so an account and its
         tools appear together or not at all.
         """
         existing = {r.name for r in await self._fetch_rows(str(account_id))}

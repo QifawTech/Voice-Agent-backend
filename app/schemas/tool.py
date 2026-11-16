@@ -190,7 +190,7 @@ def _check_placeholders(
 
 
 class ToolCreate(BaseModel):
-    """Request body for adding a tool to a account."""
+    """Request body for adding a tool to an account."""
 
     name: str = Field(..., max_length=64, examples=["book_table"])
     display_name: str | None = Field(default=None, max_length=120, examples=["Book a Table"])
@@ -380,7 +380,7 @@ class ToolResponse(BaseModel):
 
 
 class ToolListResponse(BaseModel):
-    """A account's tools, plus what the agent would actually be offered."""
+    """An account's tools, plus what the agent would actually be offered."""
 
     tools: list[ToolResponse]
     total: int

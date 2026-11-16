@@ -6,7 +6,7 @@ An account is someone who signed up. That is all it means.
 It used to be called a Account, which meant "a business that has customers" —
 true for Spice Garden, false for a son in Chennai who signed up only to be
 reminded about his mother's tablets. He has no customers and no api_base_url.
-Calling his row a account told the next reader something that was not so.
+Calling his row an account told the next reader something that was not so.
 
 What an account owns depends on what it is for:
 - A multi-restaurant platform like SOPZY  (tenancy_type="multi", many SubTenants)

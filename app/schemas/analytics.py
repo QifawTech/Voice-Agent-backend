@@ -103,7 +103,7 @@ class DailyAnalyticsListResponse(BaseModel):
 
 
 class AnalyticsOverview(BaseModel):
-    """Summary dashboard data for a account (optionally filtered by restaurant)."""
+    """Summary dashboard data for an account (optionally filtered by restaurant)."""
 
     account_id: UUID
     restaurant_id: str | None = None

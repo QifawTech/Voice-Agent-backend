@@ -3,7 +3,7 @@ Voice Agent Platform — Person Model
 
 The thing the platform had no concept of: someone who receives a message but is
 not a user. A mother getting a medicine reminder has no login, no password and
-no app. She is not a account and not an admin.
+no app. She is not an account and not an admin.
 
 Everything that decides *how* to reach someone lives here rather than on the
 reminder, because it belongs to the person: her language, her timezone, the

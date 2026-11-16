@@ -5,7 +5,7 @@ Logs every voice conversation for analytics and debugging.
 Each row represents a complete conversation session between
 a customer and the AI voice agent.
 
-The restaurant_id identifies which specific restaurant (within a account)
+The restaurant_id identifies which specific restaurant (within an account)
 the conversation belongs to. For standalone accounts, this may be null.
 """
 

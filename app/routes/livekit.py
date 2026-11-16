@@ -146,7 +146,7 @@ class LiveKitTokenRequest(BaseModel):
         default=None,
         description=(
             "Free-form per-call values supplied by the client (e.g. the phone): "
-            "customer_name, lat, lng, and anything a account's own tools expect. "
+            "customer_name, lat, lng, and anything an account's own tools expect. "
             "Each key K is exposed to tool templates as {context_K}. Values are "
             "carried through untouched and NOT validated by the platform; the "
             "account's API must treat them as untrusted. Strings only; sanitised "

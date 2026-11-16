@@ -70,7 +70,7 @@ class AccountService:
         Create a new account and associate it with the admin user.
 
         Steps:
-            1. Reject the call if this admin already has a account
+            1. Reject the call if this admin already has an account
             2. Check slug uniqueness
             3. Encrypt api_auth_token if provided
             4. Generate widget API key
@@ -86,12 +86,12 @@ class AccountService:
             The created Account instance.
 
         Raises:
-            ValueError: If the admin already has a account, or the slug is taken.
+            ValueError: If the admin already has an account, or the slug is taken.
         """
         # One admin, one account. A multi-tenant customer's businesses are
         # sub-tenants, and those are only ever created by syncing the customer's
         # own API (SubTenantService.sync_from_api) — never by hand. So an admin
-        # who already has a account has no legitimate reason to create a second
+        # who already has an account has no legitimate reason to create a second
         # one: wanting more businesses means switching tenancy_type, not adding
         # accounts. Enforced here rather than in the UI because this endpoint is
         # callable directly.
@@ -158,7 +158,7 @@ class AccountService:
         # Seed the built-in restaurant tools so a new account's agent can take
         # an order the moment its API is connected, with the tools visible and
         # editable in the dashboard rather than buried in Python.
-        # Folded into this transaction: a account and its tools appear together.
+        # Folded into this transaction: an account and its tools appear together.
         from app.services.tool_registry import ToolRegistry
 
         await ToolRegistry(db=self.db, redis=self.redis).seed_presets(
@@ -265,7 +265,7 @@ class AccountService:
         admin_user: AdminUser,
     ) -> Account | None:
         """
-        Update a account's configuration.
+        Update an account's configuration.
 
         Only updates fields that are explicitly provided (not None).
         Encrypts api_auth_token if it's being updated.
@@ -342,7 +342,7 @@ class AccountService:
         self, account_id: UUID, admin_user: AdminUser
     ) -> Account | None:
         """
-        Generate a new widget API key for a account.
+        Generate a new widget API key for an account.
 
         Replaces the existing key. The old key becomes immediately invalid.
         """
@@ -664,7 +664,7 @@ class AccountService:
             logger.warning("tenant_cache_write_error", error=str(e))
 
     async def _invalidate_cache(self, account_id: UUID) -> None:
-        """Invalidate a account's Redis cache entry."""
+        """Invalidate an account's Redis cache entry."""
         if self.redis is None:
             return
 
@@ -681,7 +681,7 @@ class AccountService:
 
     async def get_tenant_by_api_key(self, api_key: str) -> Account | None:
         """
-        Look up a account by its widget API key.
+        Look up an account by its widget API key.
 
         Used by the account resolver middleware.
         First checks Redis cache, then falls back to database.

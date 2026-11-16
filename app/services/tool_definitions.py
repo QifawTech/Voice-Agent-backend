@@ -7,7 +7,7 @@ rows by ToolRegistry.load_specs().
 
 What remains is the built-in restaurant set, derived from
 app/services/tool_presets.py, in the OpenAI tool shape. It is the fallback for
-a account with no rows at all, and the definition any caller gets when it does
+an account with no rows at all, and the definition any caller gets when it does
 not pass account-specific tools.
 
 To change what the built-in restaurant tools do, edit tool_presets.py — it is
@@ -36,7 +36,7 @@ TOOL_MAP: dict[str, dict] = {
 }
 
 # Names of the built-in tools. NOT the set of names that is valid at runtime —
-# a account may have added its own, so validation belongs to the specs the
+# an account may have added its own, so validation belongs to the specs the
 # Action Router is given, not to this list.
 BUILTIN_TOOL_NAMES: set[str] = set(TOOL_MAP.keys())
 

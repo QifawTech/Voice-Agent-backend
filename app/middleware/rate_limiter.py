@@ -53,7 +53,7 @@ async def _check_rate_limit(
     redis: Redis,
 ) -> None:
     """
-    Check if a account has exceeded their rate limit.
+    Check if an account has exceeded their rate limit.
 
     Uses a Redis sorted set as a sliding window:
     1. Remove entries older than the window

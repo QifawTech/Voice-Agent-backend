@@ -35,7 +35,7 @@ logger = logging.getLogger("livekit-logging")
 
 
 # The preset tool names that correspond to an order lifecycle event, mapped to
-# the order_events.event_type they produce. Tools a account has renamed in the
+# the order_events.event_type they produce. Tools an account has renamed in the
 # dashboard won't match and simply aren't logged as order events — the canonical
 # names are what the restaurant API contract (and the mock API) use.
 ORDER_EVENT_TYPES: dict[str, str] = {

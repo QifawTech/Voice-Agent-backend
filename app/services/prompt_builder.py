@@ -152,7 +152,7 @@ SUPPORTED_PROMPT_LANGUAGES = ("english", "tamil")
 
 def resolve_language_config(voice_config: dict | None, language: str) -> dict:
     """
-    Pull a account's custom prompt + greeting for a given language.
+    Pull an account's custom prompt + greeting for a given language.
 
     Reads voice_config["prompts"][<language>] and falls back to the flat legacy
     ``greeting`` field (which applied to every language) so accounts configured

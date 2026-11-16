@@ -155,7 +155,7 @@ async def get_account(
     "/{account_id}",
     response_model=AccountResponse,
     summary="Update Account",
-    description="Update a account's configuration. Only provided fields are updated.",
+    description="Update an account's configuration. Only provided fields are updated.",
 )
 async def update_account(
     account_id: UUID,
@@ -164,7 +164,7 @@ async def update_account(
     service: AccountService = Depends(_get_service),
 ):
     """
-    Update a account's configuration.
+    Update an account's configuration.
 
     Partial update — only fields included in the request body are changed.
 
@@ -202,7 +202,7 @@ async def regenerate_api_key(
     service: AccountService = Depends(_get_service),
 ):
     """
-    Regenerate the widget API key for a account.
+    Regenerate the widget API key for an account.
 
     ⚠️ This invalidates the old key immediately. Any widgets using the
     old key will stop working until they're updated.
@@ -264,7 +264,7 @@ async def get_embed_code(
     service: AccountService = Depends(_get_service),
 ):
     """
-    Generate the widget embed code for a account.
+    Generate the widget embed code for an account.
 
     Returns an HTML snippet that restaurant owners can paste
     into their website to enable the voice ordering widget.

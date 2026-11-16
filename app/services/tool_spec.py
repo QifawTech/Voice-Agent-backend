@@ -7,7 +7,7 @@ LiveKit worker job and gets cached in Redis, where a live ORM object would
 raise DetachedInstanceError or fail to serialise.
 
 This module owns the template language that turns a tool call's arguments into
-an HTTP request, and the checks that keep a account-authored template from
+an HTTP request, and the checks that keep an account-authored template from
 pointing anywhere but the account's own API.
 
 ──────────────────────────────────────────────────────────────────────────────

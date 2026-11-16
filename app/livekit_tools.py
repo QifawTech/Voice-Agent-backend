@@ -72,7 +72,7 @@ _FILLER_DELAY_SECONDS = 0.5
 
 class RestaurantTools(llm.Toolset):
     """
-    Toolset for a account's operations, built from its configured tools.
+    Toolset for an account's operations, built from its configured tools.
 
     Injected with the account config, the specs to expose and the LiveKit room
     upon initialization.
@@ -110,7 +110,7 @@ class RestaurantTools(llm.Toolset):
         self.cancelled = False
         self.order_value: float | None = None
 
-        # A account with no configured tools falls back to the built-in
+        # An account with no configured tools falls back to the built-in
         # restaurant set, matching ToolRegistry.load_specs().
         self._specs: dict[str, ToolSpec] = {
             spec.name: spec for spec in (specs if specs is not None else PRESET_SPECS)

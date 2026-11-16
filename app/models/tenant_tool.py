@@ -1,8 +1,8 @@
 """
 Voice Agent Platform — TenantTool Model
 
-One row is one function tool the voice agent can call for a account. What used
-to be seven hardcoded Python handlers now lives here, so a account can enable,
+One row is one function tool the voice agent can call for an account. What used
+to be seven hardcoded Python handlers now lives here, so an account can enable,
 disable, edit or add tools from the dashboard without a deploy.
 
 A row carries two halves:

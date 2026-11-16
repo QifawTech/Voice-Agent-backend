@@ -1,7 +1,7 @@
 """
 Voice Agent Platform — Tool Routes
 
-CRUD for the function tools a account's voice agent can call, plus the two
+CRUD for the function tools an account's voice agent can call, plus the two
 things that make the tool builder usable rather than just possible: a catalogue
 of built-in presets to start from, and a test runner.
 
@@ -102,7 +102,7 @@ async def _require_account(
     response_model=ToolListResponse,
     summary="List Tools",
     description=(
-        "Every tool configured for this account, enabled or not. A account with "
+        "Every tool configured for this account, enabled or not. An account with "
         "no tools of its own runs on the built-in restaurant set, which the "
         "`using_preset_fallback` flag reports."
     ),

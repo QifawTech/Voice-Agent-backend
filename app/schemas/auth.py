@@ -29,7 +29,7 @@ class UserRegister(BaseModel):
     # This endpoint is public and unauthenticated, so anything it reads from the
     # body is attacker-controlled. Accepting `role` let anyone self-assign
     # super_admin (access to every account); accepting `account_id` let anyone
-    # bind themselves to a account UUID they had guessed or learned, taking over
+    # bind themselves to an account UUID they had guessed or learned, taking over
     # that customer's account. Both are now fixed server-side in
     # `app/routes/auth.py`: every signup is a tenant_admin with no account.
     #

@@ -2,7 +2,7 @@
 Voice Agent Platform — Account Schemas
 
 Pydantic models for account API request validation and response serialization.
-A account represents a platform/business (e.g., SOPZY, standalone restaurant).
+An account represents a platform/business (e.g., SOPZY, standalone restaurant).
 """
 
 from datetime import datetime
@@ -56,7 +56,7 @@ class AccountCreate(BaseModel):
 
 
 class AccountUpdate(BaseModel):
-    """Request body for updating a account. All fields optional."""
+    """Request body for updating an account. All fields optional."""
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
     slug: str | None = Field(
@@ -146,7 +146,7 @@ class SubTenantResponse(BaseModel):
 
 
 class SubTenantListResponse(BaseModel):
-    """List of sub-tenants for a account."""
+    """List of sub-tenants for an account."""
 
     sub_tenants: list[SubTenantResponse]
     total: int

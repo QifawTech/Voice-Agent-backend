@@ -5,7 +5,7 @@ Tracks every order-related action taken through voice conversations.
 Events include: order created, order checked, order cancelled.
 Used for analytics and audit trails.
 
-The restaurant_id identifies which specific restaurant (within a account)
+The restaurant_id identifies which specific restaurant (within an account)
 the order belongs to.
 """
 

@@ -62,7 +62,7 @@ router = APIRouter(prefix="/api/v1/voice", tags=["Voice"])
 
 
 def _tts_opts(account) -> dict:
-    """TTS provider overrides from a account's voice_config, for SpeechService.
+    """TTS provider overrides from an account's voice_config, for SpeechService.
 
     Returns ElevenLabs options only when the account switched to it in the
     dashboard (voice_config.tts_provider == "elevenlabs"); otherwise an empty
@@ -88,7 +88,7 @@ def _tts_opts(account) -> dict:
     response_model=SessionResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Create Voice Session",
-    description="Create a new voice conversation session for a account.",
+    description="Create a new voice conversation session for an account.",
 )
 async def create_session(
     restaurant_id: str | None = Query(

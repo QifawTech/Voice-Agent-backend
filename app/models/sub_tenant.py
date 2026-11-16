@@ -1,8 +1,12 @@
 """
 Voice Agent Platform — SubTenant Model
 
-Represents one account *of* a multi-tenant customer. For a restaurant platform
+Represents one tenant *of* a multi-tenant customer. For a restaurant platform
 like SOPZY, one SubTenant is one restaurant.
+
+The word "tenant" is right here and was kept when the rest of the platform
+moved to "account". A SubTenant is not an account — it is one of the
+businesses inside somebody else's account, which is exactly what a tenant is.
 
 IMPORTANT — there is only ONE API per account:
     Sub-tenants do NOT hold api_base_url or api_auth_token. The customer exposes
@@ -35,7 +39,7 @@ from app.database import Base
 
 
 class SubTenant(Base):
-    """A account belonging to a multi-tenant customer."""
+    """One tenant of a multi-tenant customer: one restaurant inside SOPZY."""
 
     __tablename__ = "sub_tenants"
 

@@ -13,7 +13,7 @@ The Action Router:
 
 There is no per-tool handler any more. Which tools exist, where they point and
 what they send all come from the account's rows in tenant_tools, resolved into
-ToolSpecs by ToolRegistry and passed in by the caller. A account can add a tool
+ToolSpecs by ToolRegistry and passed in by the caller. An account can add a tool
 from the dashboard and this file does not change.
 
 Callers that have no registry to hand — the standalone scripts, and anything
@@ -572,7 +572,7 @@ class ActionRouter:
     @staticmethod
     def _get_tenant_attr(account: Any, attr: str) -> Any:
         """
-        Get an attribute from a account, supporting both model objects and dicts.
+        Get an attribute from an account, supporting both model objects and dicts.
 
         This makes the router work with both SQLAlchemy Account models
         and plain dicts (e.g., from Redis cache).

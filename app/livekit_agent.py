@@ -150,7 +150,7 @@ def build_instruction_text(tenant_name: str, language: str, voice_config: dict |
     tone = voice_config.get("tone", "friendly and professional")
     extra = voice_config.get("extra_instructions", "")
 
-    # A account can paste their own instructions per language from the dashboard.
+    # An account can paste their own instructions per language from the dashboard.
     # When set, it replaces the default persona/role below — but the mandatory
     # ordering, TTS, and tool-calling rules are ALWAYS appended so ordering and
     # the voice engine keep working no matter what the account wrote.
@@ -271,7 +271,7 @@ def build_initial_greeting(
          greeting API returned (api mode). Spoken verbatim.
       2. the account's typed greeting for this language (default mode), from
          voice_config via the dashboard.
-      3. a last-resort English welcome, used only when a account is misconfigured
+      3. a last-resort English welcome, used only when an account is misconfigured
          (api mode but the API failed, and no typed greeting). Deliberately bare:
          real wording comes from the API or the typed greeting, never from here.
     """
@@ -292,7 +292,7 @@ def resolve_greeting_spec(tool_specs: Sequence[ToolSpec] | None) -> ToolSpec | N
     """The greeting tool for this account: their own if configured, else the default.
 
     The greeting tool is seeded into every account and editable from the
-    dashboard, so a future client can repoint it at their own API. A account
+    dashboard, so a future client can repoint it at their own API. An account
     whose rows predate the tool (or who deleted it) falls back to the built-in
     preset, so existing restaurants keep their greeting without a re-seed. If
     even the preset is missing, there is simply no greeting fetch.
@@ -496,7 +496,7 @@ def get_tts_plugin(
 
 async def resolve_tenant_from_metadata(metadata: dict) -> dict | None:
     """
-    Resolve a account from the metadata passed by the frontend.
+    Resolve an account from the metadata passed by the frontend.
 
     The frontend sends metadata as JSON with:
         - account_id (str): UUID of the account

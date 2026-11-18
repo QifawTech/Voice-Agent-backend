@@ -767,8 +767,14 @@ async def agenda(
         .order_by(Occurrence.due_at)
     )
     if not include_closed:
+        # "missed" belongs in the default view even though it is a terminal
+        # status. The agenda is what is coming AND what was missed: a reminder
+        # that exhausted every rung of the ladder is the single most important
+        # row on this page, and leaving it out meant the dashboard showed
+        # nothing at all for the night nobody answered. Done and cancelled
+        # stay behind include_closed — they are settled, and they are noise.
         query = query.where(
-            Occurrence.status.in_(["scheduled", "claimed", "sent"])
+            Occurrence.status.in_(["scheduled", "claimed", "sent", "missed"])
         )
 
     rows = (await db.execute(query)).unique().scalars().all()
@@ -795,7 +801,15 @@ async def agenda(
         local_now = to_local(now, reminder.timezone)
         local_due = occurrence.local_due_at
 
-        if occurrence.due_at < now and occurrence.status in ("scheduled", "claimed"):
+        # A missed occurrence is overdue by definition — it is in the past and
+        # nobody answered. Without it here it fell through to the date tests
+        # below and surfaced under "This week", which reads as something still
+        # to come.
+        if occurrence.due_at < now and occurrence.status in (
+            "scheduled",
+            "claimed",
+            "missed",
+        ):
             buckets["overdue"].append(item)
         elif local_due.date() == local_now.date():
             buckets["today"].append(item)

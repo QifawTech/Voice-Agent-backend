@@ -173,6 +173,20 @@ class Reminder(Base):
     # ---- Relationships ----
     agent = relationship("Agent", back_populates="reminders")
     person = relationship("Person", back_populates="reminders")
+
+    # The invoice this reminder is chasing, if it is a Vasool chase rather
+    # than a Nudge reminder. Null for every Nudge row.
+    #
+    # Needed because what a chase message says — ₹4,500, invoice INV-2026-11,
+    # the payment link — lives on the invoice, not here. viewonly, because the
+    # link is owned by `invoices.reminder_id` and writing it from both ends is
+    # how two rows end up disagreeing about which chase belongs to which bill.
+    invoice = relationship(
+        "Invoice",
+        uselist=False,
+        viewonly=True,
+        primaryjoin="Reminder.id == foreign(Invoice.reminder_id)",
+    )
     occurrences = relationship(
         "Occurrence",
         back_populates="reminder",

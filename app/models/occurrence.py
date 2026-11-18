@@ -35,6 +35,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    JSON,
     DateTime,
     ForeignKey,
     Index,
@@ -102,6 +103,23 @@ class Occurrence(Base):
     # It is what lets four occurrences from one passport date say four
     # different things.
     offset_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # ---- Per-step overrides (Vasool, phase 5) ----
+    #
+    # A Nudge reminder uses one ladder and one voice for every occurrence it
+    # ever produces: "BP tablet" is the same sentence on the same channels
+    # tonight and next March.
+    #
+    # A chase is not like that. The step three days before Kumar's bill is due
+    # is a friendly WhatsApp; the step seven days after is a firm phone call.
+    # Same invoice, same customer, deliberately different temperature — because
+    # a firm message from a stranger gets reported and a polite one gets paid.
+    #
+    # So these two columns let one occurrence carry its own step's settings.
+    # Null means "use the reminder's", which is every Nudge row ever written,
+    # and is why phase 5 changed one line of the engine rather than forking it.
+    channel_ladder: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    tone: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     # ---- State ----
     status: Mapped[str] = mapped_column(

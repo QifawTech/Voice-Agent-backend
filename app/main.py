@@ -312,6 +312,7 @@ def create_app() -> FastAPI:
     from app.routes.livekit import router as livekit_router
     from app.routes.elevenlabs import router as elevenlabs_router
     from app.routes.reminders import router as reminders_router
+    from app.routes.vasool import router as vasool_router
     from app.routes.whatsapp import router as whatsapp_router
 
     app.include_router(auth_router)
@@ -323,6 +324,7 @@ def create_app() -> FastAPI:
     app.include_router(livekit_router)
     app.include_router(elevenlabs_router)
     app.include_router(reminders_router)
+    app.include_router(vasool_router)
     app.include_router(whatsapp_router)
 
     logger.info("fastapi_app_created", routes=len(app.routes))

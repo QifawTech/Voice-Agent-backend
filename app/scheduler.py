@@ -89,6 +89,75 @@ class SchedulerService:
         except Exception as exc:
             logger.exception("top_up_failed", error=str(exc))
 
+    async def run_standing_billing(self) -> None:
+        """
+        Raise today's standing invoices for every Vasool agent.
+
+        The owner set up "₹4,500 on the 5th" once in January; this is what
+        makes it happen in February without him. Without it he logs in every
+        month to retype the same thirty rows, which he will do twice and then
+        stop — and a product he stops using is one he cancels.
+
+        Runs before the nightly top-up so a freshly raised invoice's chase
+        steps are in the database before anything looks for what is due.
+
+        Each agent is committed on its own. One business with a bad row must
+        not stop the other twenty-nine from being billed.
+        """
+        from sqlalchemy import select
+
+        from app.database import async_session_factory
+        from app.models.account import Account
+        from app.models.agent import Agent
+        from app.services import chase_generator
+
+        raised = 0
+        failed = 0
+        try:
+            async with async_session_factory() as session:
+                agents = (
+                    (
+                        await session.execute(
+                            select(Agent).where(
+                                Agent.type == "vasool", Agent.is_active.is_(True)
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+
+                for agent in agents:
+                    try:
+                        account = (
+                            await session.execute(
+                                select(Account).where(Account.id == agent.account_id)
+                            )
+                        ).scalar_one_or_none()
+                        invoices = await chase_generator.raise_standing_invoices(
+                            session,
+                            agent_id=agent.id,
+                            business_name=(account.name if account else agent.name),
+                            upi_id=(account.upi_id if account else None),
+                        )
+                        await session.commit()
+                        raised += len(invoices)
+                    except Exception as exc:  # noqa: BLE001
+                        await session.rollback()
+                        failed += 1
+                        logger.exception(
+                            "standing_billing_agent_failed",
+                            agent_id=str(agent.id),
+                            error=str(exc),
+                        )
+
+            logger.info("standing_billing", raised=raised, agents_failed=failed)
+            await self._heartbeat(
+                "standing_billing", f"{raised} invoices raised"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("standing_billing_failed", error=str(exc))
+
     # ---- heartbeat ----
 
     async def _heartbeat(self, job: str, detail: str) -> None:
@@ -155,6 +224,19 @@ class SchedulerService:
             minute=0,
             id="reminder_top_up",
             name="Nightly top-up — generate the next 60 days",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=3600,
+        )
+        self.scheduler.add_job(
+            self.run_standing_billing,
+            "cron",
+            # An hour before the top-up, so an invoice raised tonight has its
+            # chase steps written before anything goes looking for them.
+            hour=max(settings.REMINDER_TOPUP_HOUR_UTC - 1, 0),
+            minute=30,
+            id="standing_billing",
+            name="Standing billing — raise this month's invoices",
             max_instances=1,
             coalesce=True,
             # A missed nightly run is worth doing hours late: the occurrences

@@ -8,9 +8,12 @@ This ensures Alembic can detect all tables for auto-generation.
 from app.models.account import Account
 from app.models.admin_user import AdminUser
 from app.models.agent import Agent
+from app.models.chase_policy import ChasePolicy
 from app.models.conversation_log import ConversationLog
+from app.models.customer import Customer
 from app.models.daily_analytics import DailyAnalytics
 from app.models.delivery import Delivery
+from app.models.invoice import Invoice
 from app.models.occurrence import Occurrence
 from app.models.order_event import OrderEvent
 from app.models.person import Person
@@ -32,4 +35,8 @@ __all__ = [
     "Reminder",
     "Occurrence",
     "Delivery",
+    # ---- Vasool ----
+    "Customer",
+    "Invoice",
+    "ChasePolicy",
 ]

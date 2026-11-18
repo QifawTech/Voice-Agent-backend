@@ -579,7 +579,13 @@ class ReminderEngine:
         rung is tried immediately. The ladder's waits are for silence, not for
         a broken mail server.
         """
-        ladder = list(reminder.channel_ladder or [])
+        # The occurrence's own ladder wins when it has one. That is the whole
+        # of what phase 5 changed in this engine: a Vasool chase step three
+        # days before the due date is a friendly WhatsApp, and the step seven
+        # days after is a firm call, so the channels belong to the step rather
+        # than to the invoice. Every Nudge occurrence ever written has None
+        # here and falls through to the reminder's, exactly as before.
+        ladder = list(occurrence.channel_ladder or reminder.channel_ladder or [])
 
         for index in range(start_index, len(ladder)):
             if occurrence.attempts_made >= reminder.max_attempts:
@@ -1087,12 +1093,20 @@ class ReminderEngine:
         voice settings, which live on the agent that owns the reminder. Without
         it, every reminder call raised MissingGreenlet instead of ringing a
         phone — the lazy load that cannot happen inside an async session.
+
+        The invoice joined in phase 5 for the same reason. A chase message
+        says "your October bill of ₹4,500 is due" and every one of those facts
+        is on the invoice. It is null for every Nudge reminder, which is what
+        an outer join costs nothing to express.
         """
         result = await session.execute(
             select(Occurrence)
             .options(
                 joinedload(Occurrence.reminder).joinedload(Reminder.person),
-                joinedload(Occurrence.reminder).joinedload(Reminder.agent),
+                joinedload(Occurrence.reminder)
+                .joinedload(Reminder.agent)
+                .joinedload(Agent.account),
+                joinedload(Occurrence.reminder).joinedload(Reminder.invoice),
             )
             .where(Occurrence.id == occurrence_id)
         )

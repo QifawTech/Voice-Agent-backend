@@ -96,7 +96,17 @@ def build(
     `build_spoken` and never gets the email's links or footer: there is nothing
     to click on a telephone, and reading "dash dash dash" to an 82-year-old is
     not a reminder.
+
+    A reminder with an invoice behind it is a Vasool chase, and says something
+    different in a different voice — see `build_chase`. Routing on the invoice
+    rather than on a flag means a chase cannot accidentally be worded as a
+    Nudge reminder: there is nowhere for the two to disagree.
     """
+    if getattr(reminder, "invoice", None) is not None:
+        return build_chase(
+            reminder=reminder, person=person, occurrence=occurrence, channel=channel
+        )
+
     if channel == "call":
         spoken = build_spoken(
             reminder=reminder, person=person, occurrence=occurrence
@@ -304,11 +314,25 @@ def build_spoken(
     language = spoken_language(person.language)
     shape = _SPOKEN_SHAPE.get(reminder.category, "generic")
 
+    # A Vasool chase opens by saying who is calling and then what is owed.
+    # Everything after the opening — the tools, the silence detection, the
+    # hang-up — is identical, which is why this is one line and not a second
+    # call script.
+    chase_opening = (
+        build_chase_spoken_opening(
+            reminder=reminder, person=person, occurrence=occurrence
+        )
+        if getattr(reminder, "invoice", None) is not None
+        else None
+    )
+
     # An expiry speaks as a warning, not as a due date: a passport that expires
     # in nine months is not something to do tonight, and saying "it is time to"
     # about it would be wrong.
     phrase = expiry_phrase(occurrence.offset_days)
-    if phrase:
+    if chase_opening is not None:
+        opening = chase_opening
+    elif phrase:
         opening = _expiry_opening(language, person.name, reminder.title, phrase)
     else:
         opening = _SPOKEN_LEAD[language][shape].format(
@@ -357,3 +381,230 @@ def _expiry_opening(language: str, name: str, title: str, phrase: str) -> str:
         "malayalam": "{name}, നിങ്ങളുടെ {title} പുതുക്കേണ്ട സമയമായി.",
     }
     return renewal[language].format(name=name, title=title)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Chase wording — phase 5, Vasool
+# ──────────────────────────────────────────────────────────────────────
+#
+# The problem: the same four facts, sent at the wrong temperature, cost the
+# business the customer.
+#
+# Kumar owes ₹4,500. Three days before it is due, a polite note gets it paid.
+# The same polite note seven days late gets ignored. A firm note three days
+# EARLY gets the business reported and the sender blocked — and on a shared
+# WhatsApp number that takes down every other business on the platform.
+#
+# So the facts never change and the temperature does. That is the whole of
+# what `tone` on an occurrence is for.
+#
+#     friendly   before and on the due date
+#     neutral    a few days late — stating a fact, not accusing
+#     firm       a week late — direct, still not threatening
+#
+# There is no fourth, angrier tone, and there is deliberately no mention of
+# consequences, legal or otherwise. A platform that lets one business threaten
+# people is a platform that gets every business on it blocked.
+
+_CHASE_LEAD = {
+    "friendly": "Just a reminder — your {what} of {amount} is due on {due}.",
+    "neutral": "Your {what} of {amount} was due on {due} and is still showing as unpaid.",
+    "firm": "Your {what} of {amount} is now {days} days overdue.",
+}
+
+_CHASE_SUBJECT = {
+    "friendly": "{business}: {what} due {due}",
+    "neutral": "{business}: {what} is overdue",
+    "firm": "{business}: {what} — {days} days overdue",
+}
+
+
+def format_rupees(amount) -> str:
+    """
+    An amount as an Indian reader expects it: ₹1,24,500 rather than ₹124,500.
+
+    Lakhs are grouped in twos after the first three digits. Getting this wrong
+    is a small thing that makes a message look foreign, and a message that
+    looks foreign looks like a scam.
+    """
+    whole = int(round(float(amount)))
+    text = str(abs(whole))
+    if len(text) > 3:
+        head, tail = text[:-3], text[-3:]
+        parts = []
+        while len(head) > 2:
+            parts.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            parts.insert(0, head)
+        text = ",".join(parts) + "," + tail
+    return ("-" if whole < 0 else "") + "₹" + text
+
+
+def business_name(reminder: Reminder) -> str:
+    """
+    The name a customer should see on a chase message.
+
+    The account's name, not the agent's. An agent is named by the owner for
+    his own navigation — "Payment reminders", "Fees" — and Kumar receiving a
+    message signed "Payment reminders" has no idea who is asking him for
+    ₹4,500. He knows "Spice Garden", because that is who he buys from.
+
+    Getting this wrong does not look like a bug. It looks like a scam, and it
+    is answered by not paying and reporting the sender.
+    """
+    agent = getattr(reminder, "agent", None)
+    if agent is None:
+        return "your supplier"
+    account = getattr(agent, "account", None)
+    if account is not None and account.name:
+        return account.name
+    return agent.name
+
+
+def chase_tone(occurrence: Occurrence) -> str:
+    """
+    The temperature for this step.
+
+    Read from the occurrence, which carries what the chase policy decided when
+    the invoice was raised. Falling back on the offset rather than defaulting
+    to "firm" matters: an occurrence written before tones existed, or by a
+    policy missing the field, must not suddenly start shouting at somebody.
+    """
+    if occurrence.tone:
+        return occurrence.tone
+    offset = occurrence.offset_days or 0
+    if offset <= 0:
+        return "friendly"
+    if offset <= 3:
+        return "neutral"
+    return "firm"
+
+
+def build_chase(
+    *,
+    reminder: Reminder,
+    person: Person,
+    occurrence: Occurrence,
+    channel: str,
+) -> Message:
+    """
+    What a chase step says, in writing.
+
+    Reads the invoice off the reminder, so the amount, the due date and the
+    payment link are the real ones rather than a copy made when the chase was
+    written. An invoice part-paid yesterday asks for the balance today.
+    """
+    invoice = reminder.invoice
+    business = business_name(reminder)
+    tone = chase_tone(occurrence)
+    what = invoice.description or f"invoice {invoice.number}"
+    due = f"{invoice.due_on:%d %b}"
+    days = max((occurrence.local_due_at.date() - invoice.due_on).days, 0)
+
+    # Ask for what is actually left. Someone who has paid ₹2,000 of ₹4,500 and
+    # is then asked for ₹4,500 again concludes the business has lost his money.
+    outstanding = invoice.outstanding
+    part_paid = float(invoice.paid_amount or 0) > 0
+
+    lead = _CHASE_LEAD[tone].format(
+        what=what, amount=format_rupees(outstanding), due=due, days=days
+    )
+
+    lines = [f"Hello {person.name},", "", lead]
+
+    if part_paid:
+        lines += [
+            "",
+            f"We have received {format_rupees(invoice.paid_amount)} of "
+            f"{format_rupees(invoice.amount)}. This is the balance.",
+        ]
+
+    if invoice.payment_link_url:
+        lines += ["", "You can pay here:", invoice.payment_link_url]
+
+    if channel == "email":
+        lines += [
+            "",
+            "Already paid? Use this link and we will stop the reminders while "
+            "we check:",
+            answer_url(occurrence.id, "done"),
+        ]
+
+    lines += [
+        "",
+        "---",
+        f"{business} · invoice {invoice.number}",
+        "Reply STOP to receive no further messages.",
+    ]
+
+    return Message(
+        subject=_CHASE_SUBJECT[tone].format(
+            business=business, what=what, due=due, days=days
+        ),
+        body="\n".join(lines),
+    )
+
+
+# The spoken opening for a chase call, per language and per tone. The plan's
+# own walkthrough is the Tamil friendly line, kept close to as written there.
+#
+# Like every Indian-language string in this file, these need a native speaker
+# to sign them off before the first real call. Money is a harder register than
+# medicine: a sentence that is a shade too direct in Tamil is an insult, and an
+# insulted customer does not pay faster.
+_CHASE_SPOKEN = {
+    "english": {
+        "friendly": "Hello {name}, calling from {business}. Your {what} of {amount} is due on {due}.",
+        "neutral": "Hello {name}, calling from {business}. Your {what} of {amount} was due on {due} and is still pending.",
+        "firm": "Hello {name}, calling from {business}. Your {what} of {amount} is now {days} days overdue.",
+    },
+    "tamil": {
+        "friendly": "வணக்கம் {name}, {business}-ல இருந்து. உங்க {what} {amount} {due} அன்னைக்கு கட்டணும்.",
+        "neutral": "வணக்கம் {name}, {business}-ல இருந்து. உங்க {what} {amount} பாக்கி இருக்கு.",
+        "firm": "வணக்கம் {name}, {business}-ல இருந்து. உங்க {what} {amount} {days} நாளா பாக்கி இருக்கு.",
+    },
+    "telugu": {
+        "friendly": "నమస్కారం {name}, {business} నుంచి. మీ {what} {amount} {due} నాటికి కట్టాలి.",
+        "neutral": "నమస్కారం {name}, {business} నుంచి. మీ {what} {amount} ఇంకా పెండింగ్‌లో ఉంది.",
+        "firm": "నమస్కారం {name}, {business} నుంచి. మీ {what} {amount} {days} రోజులుగా పెండింగ్‌లో ఉంది.",
+    },
+    "kannada": {
+        "friendly": "ನಮಸ್ಕಾರ {name}, {business} ಇಂದ. ನಿಮ್ಮ {what} {amount} {due} ರಂದು ಕಟ್ಟಬೇಕು.",
+        "neutral": "ನಮಸ್ಕಾರ {name}, {business} ಇಂದ. ನಿಮ್ಮ {what} {amount} ಇನ್ನೂ ಬಾಕಿ ಇದೆ.",
+        "firm": "ನಮಸ್ಕಾರ {name}, {business} ಇಂದ. ನಿಮ್ಮ {what} {amount} {days} ದಿನಗಳಿಂದ ಬಾಕಿ ಇದೆ.",
+    },
+    "malayalam": {
+        "friendly": "നമസ്കാരം {name}, {business}-ൽ നിന്ന്. നിങ്ങളുടെ {what} {amount} {due}-ന് അടയ്ക്കണം.",
+        "neutral": "നമസ്കാരം {name}, {business}-ൽ നിന്ന്. നിങ്ങളുടെ {what} {amount} ഇപ്പോഴും ബാക്കിയാണ്.",
+        "firm": "നമസ്കാരം {name}, {business}-ൽ നിന്ന്. നിങ്ങളുടെ {what} {amount} {days} ദിവസമായി ബാക്കിയാണ്.",
+    },
+}
+
+
+def build_chase_spoken_opening(
+    *, reminder: Reminder, person: Person, occurrence: Occurrence
+) -> str:
+    """
+    The first sentence of a chase call, spoken word for word.
+
+    Never generated by the model, for the same reason the Nudge opening is
+    not: this is what a customer hears from an unknown number, and it is the
+    two seconds in which they decide whether this is their supplier or a scam.
+    It says who is calling before it says anything about money.
+    """
+    invoice = reminder.invoice
+    business = business_name(reminder)
+    language = spoken_language(person.language)
+    tone = chase_tone(occurrence)
+    days = max((occurrence.local_due_at.date() - invoice.due_on).days, 0)
+
+    table = _CHASE_SPOKEN.get(language, _CHASE_SPOKEN["english"])
+    return table[tone].format(
+        name=person.name,
+        business=business,
+        what=invoice.description or "bill",
+        amount=format_rupees(invoice.outstanding),
+        due=f"{invoice.due_on:%d %b}",
+        days=days,
+    )

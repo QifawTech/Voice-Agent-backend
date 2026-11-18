@@ -182,10 +182,73 @@ class Settings(BaseSettings):
     # actually charges; 0 leaves the column empty rather than inventing it.
     CALL_COST_PER_MINUTE: float = 0.0
 
+    # ---- WhatsApp: Meta Cloud API (reminder engine, phase 4) ----
+    #
+    # None of these have a usable default, on purpose. A half-configured
+    # WhatsApp sender is worse than none: a message that fails Meta's checks
+    # still counts against the number's quality score, and a number with a bad
+    # enough score is blocked along with every account sending through it.
+    #
+    # The phone number id is NOT the phone number. It is the id Meta assigns to
+    # a number inside a WhatsApp Business Account, and it is what the send URL
+    # is built from.
+    WHATSAPP_PHONE_NUMBER_ID: str = ""
+    WHATSAPP_ACCESS_TOKEN: str = ""
+
+    # Graph API version in the send URL. Pinned rather than "latest", because
+    # Meta retires versions on a schedule and an unpinned client starts failing
+    # on a date nobody chose.
+    WHATSAPP_API_VERSION: str = "v21.0"
+
+    # The string Meta echoes back when the webhook is first subscribed. Any
+    # value, as long as it matches what is typed into the Meta dashboard.
+    WHATSAPP_VERIFY_TOKEN: str = ""
+
+    # The app secret, used to check X-Hub-Signature-256 on every inbound
+    # webhook. Without it the endpoint would accept anything that knows the
+    # URL — and what the webhook accepts can close somebody's medicine
+    # reminder or opt them out of being reminded at all.
+    WHATSAPP_APP_SECRET: str = ""
+
+    # How long the send waits on Meta before giving up and letting the ladder
+    # climb. Must stay well under the escalation wait between rungs.
+    WHATSAPP_TIMEOUT_SECONDS: int = 20
+
+    # Rupees per conversation, for the delivery log's cost column, same as
+    # CALL_COST_PER_MINUTE. 0 leaves the column empty rather than inventing it.
+    WHATSAPP_COST_PER_MESSAGE: float = 0.0
+
     @property
     def smtp_configured(self) -> bool:
         """Whether the email channel has enough settings to send anything."""
         return bool(self.SMTP_HOST and self.SMTP_FROM)
+
+    @property
+    def whatsapp_configured(self) -> bool:
+        """
+        Whether the WhatsApp channel could send right now.
+
+        Both halves are required: the number id says where to send from, the
+        token says we are allowed to. Either one missing means every send
+        would fail at Meta, so the channel reports itself unconfigured and the
+        ladder skips the rung instead.
+
+        False is a normal state, not an error. It is what the platform looks
+        like for the two to four weeks Meta business verification takes.
+        """
+        return bool(self.WHATSAPP_PHONE_NUMBER_ID and self.WHATSAPP_ACCESS_TOKEN)
+
+    @property
+    def whatsapp_webhook_configured(self) -> bool:
+        """
+        Whether inbound WhatsApp can be accepted.
+
+        Separate from sending on purpose. Meta verifies the webhook URL before
+        the number is live, so these two arrive at different times, and the
+        webhook must refuse every request until the app secret is set rather
+        than fall back to trusting unsigned payloads.
+        """
+        return bool(self.WHATSAPP_VERIFY_TOKEN and self.WHATSAPP_APP_SECRET)
 
     @property
     def calling_configured(self) -> bool:

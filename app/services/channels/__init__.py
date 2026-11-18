@@ -12,14 +12,18 @@ reminders.
 
 Replacing a placeholder is the whole of what phases 3 and 4 do here:
 
-    phase 3   VoiceChannel  — LiveKit SIP outbound, in place of the stub  DONE
-    phase 4   WhatsAppChannel — Meta Cloud API templates, in place of the stub
+    phase 3   VoiceChannel    — LiveKit SIP outbound, in place of the stub  DONE
+    phase 4   WhatsAppChannel — Meta Cloud API templates, in place of the stub  DONE
 
-Phase 3 has swapped the call stub for the real adapter, and nothing else in
-the engine changed — which was the claim this interface was built to make.
-Note that the voice channel still reports itself unconfigured until a trunk id
-is set, so a platform waiting on carrier KYC behaves exactly as it did before:
-the ladder skips the call rung and the reminder arrives by email.
+Both stubs are now real adapters, and the engine did not change for either —
+which was the claim this interface was built to make. Both still report
+themselves unconfigured until their credentials exist, so a platform waiting on
+carrier KYC and Meta business verification behaves exactly as it did on day
+one: the ladder skips the rungs it cannot use and the reminder arrives by
+email, with a skipped delivery row saying why.
+
+Only SMS remains a placeholder, and that one is deliberate rather than
+pending. The plan drops SMS to avoid DLT registration with TRAI entirely.
 """
 
 from app.services.channels.base import (
@@ -30,6 +34,7 @@ from app.services.channels.base import (
 from app.services.channels.email import EmailChannel
 from app.services.channels.sms import SmsChannel
 from app.services.channels.voice import VoiceChannel
+from app.services.channels.whatsapp import WhatsAppChannel
 
 # Order matters only as documentation; a reminder's own channel_ladder decides
 # what is tried and in what sequence.
@@ -48,14 +53,9 @@ def build_channels() -> dict[str, Channel]:
         # Real since phase 3. Reports itself unconfigured, exactly as the stub
         # did, until SIP_OUTBOUND_TRUNK_ID is set.
         "call": VoiceChannel(),
-        "whatsapp": UnconfiguredChannel(
-            name="whatsapp",
-            provider="meta-cloud",
-            reason=(
-                "WhatsApp is not configured yet: it needs Meta business "
-                "verification and approved templates (phase 4)."
-            ),
-        ),
+        # Real since phase 4. Reports itself unconfigured, exactly as the stub
+        # did, until WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_ACCESS_TOKEN are set.
+        "whatsapp": WhatsAppChannel(),
         "email": EmailChannel(),
         "sms": SmsChannel(),
     }
@@ -66,6 +66,8 @@ __all__ = [
     "SendResult",
     "EmailChannel",
     "SmsChannel",
+    "VoiceChannel",
+    "WhatsAppChannel",
     "UnconfiguredChannel",
     "CHANNEL_NAMES",
     "build_channels",

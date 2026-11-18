@@ -128,10 +128,79 @@ class Settings(BaseSettings):
     # evening medicine reminders have gone out, before midnight.
     REMINDER_TOPUP_HOUR_UTC: int = 18
 
+    # ---- Telephony (the reminder engine's call channel) ----
+    # Amma has a basic phone. No email, no app, no English. Until the engine
+    # can ring a telephone, the one person Nudge exists for cannot be reached
+    # at all — which is the whole of what this block turns on.
+    #
+    # Empty SIP_OUTBOUND_TRUNK_ID means "not configured": the voice adapter
+    # then reports itself unavailable, the ladder skips the call rung and the
+    # reminder still arrives by email, with a skipped delivery saying why.
+    # Nothing here has a usable default, and that is deliberate — a half-set
+    # trunk id that silently fails is worse than an obviously empty one.
+    SIP_OUTBOUND_TRUNK_ID: str = ""
+
+    # The number the call appears to come from. The trunk already knows which
+    # numbers it owns; this picks one when it owns several, and is what the
+    # recipient sees. Shown to an 82-year-old deciding whether to answer, so
+    # it matters more than it looks.
+    SIP_FROM_NUMBER: str = ""
+
+    # Only used by scripts/provision_sip_trunk.py, which registers the trunk
+    # with LiveKit once. The running engine never reads them — it works from
+    # the trunk id above.
+    SIP_TRUNK_ADDRESS: str = ""
+    SIP_TRUNK_USERNAME: str = ""
+    SIP_TRUNK_PASSWORD: str = ""
+    SIP_TRUNK_TRANSPORT: str = "udp"  # VoiceLink's LiveKit guide prefers UDP
+
+    # How long to let the phone ring before giving up on this rung. 30 seconds
+    # is about six rings: long enough for someone to reach the phone, short
+    # enough that the ladder still has time to try WhatsApp and email inside
+    # the reminder's grace window.
+    CALL_RINGING_TIMEOUT_SECONDS: int = 30
+
+    # A hard ceiling on one call, enforced by LiveKit rather than trusted to
+    # the agent. A reminder conversation is four sentences; anything still
+    # running at three minutes is a loop, and a loop that dials is a loop that
+    # spends money.
+    CALL_MAX_DURATION_SECONDS: int = 180
+
+    # The explicit dispatch name of the reminder worker. Explicit, so a
+    # reminder call can never be picked up by the restaurant agent: that
+    # worker takes any room offered to it, and a confused restaurant agent
+    # phoning somebody's mother is the one failure worth designing out.
+    CALL_AGENT_NAME: str = "nudge-reminder"
+
+    # Longest the tick will wait for a call to be answered before treating the
+    # rung as silence. Must stay under the five-minute escalation wait, or the
+    # tick blocks the other reminders due in the same minute.
+    CALL_PLACE_TIMEOUT_SECONDS: int = 60
+
+    # Rupees per minute, used only to fill the delivery log's cost column so
+    # phase 8 has something to cap spend against. Set it to what the carrier
+    # actually charges; 0 leaves the column empty rather than inventing it.
+    CALL_COST_PER_MINUTE: float = 0.0
+
     @property
     def smtp_configured(self) -> bool:
         """Whether the email channel has enough settings to send anything."""
         return bool(self.SMTP_HOST and self.SMTP_FROM)
+
+    @property
+    def calling_configured(self) -> bool:
+        """
+        Whether the call channel could dial a phone right now.
+
+        One setting decides it: the trunk id. Everything else about a call —
+        the number it comes from, the ring timeout — has a working default or
+        is optional, but without a registered outbound trunk LiveKit has no
+        route to the phone network and the dial fails at the first attempt.
+
+        False is a normal state, not an error. It is what the platform looks
+        like while the carrier's KYC is still being processed.
+        """
+        return bool(self.SIP_OUTBOUND_TRUNK_ID)
 
     @property
     def cors_origins_list(self) -> list[str]:

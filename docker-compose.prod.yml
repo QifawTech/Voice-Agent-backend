@@ -79,6 +79,10 @@ services:
     command: --node-ip ${EC2_PUBLIC_IP}
     environment:
       LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      # Required by SIP, and only by SIP. The SIP service and the server find
+      # each other over Redis; without it livekit-sip starts, looks healthy,
+      # and never receives a dial request. Harmless when SIP is not running.
+      LIVEKIT_REDIS_ADDRESS: redis:6379
       LIVEKIT_RTC_PORT_RANGE_START: "50000"
       LIVEKIT_RTC_PORT_RANGE_END: "50060"
       LIVEKIT_RTC_TCP_PORT: "7881"
@@ -141,6 +145,64 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+
+  # ---------- the reminder call worker (phase 3) ----------
+  #
+  # A second worker, not a second entrypoint in the first one. `worker` above
+  # answers the phone for restaurants and accepts any room offered to it; this
+  # one registers under an explicit dispatch name and only ever gets rooms
+  # that asked for it by name. That separation is what stops a prompt change
+  # on the restaurant side from putting a dinner-order agent on a call to
+  # somebody's mother.
+  #
+  # Scales with concurrent calls, not with reminders: one replica handles as
+  # many calls as the carrier's concurrency allows.
+  reminder-worker:
+    <<: *app-base
+    command: ["python", "-m", "app.reminder_agent", "start"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ---------- outbound telephony (phase 3) ----------
+  #
+  # The bridge between LiveKit rooms and the phone network. Nothing in the
+  # application talks to it directly: the engine asks the LiveKit server for a
+  # SIP participant and the server passes the request here over Redis.
+  #
+  # The EC2 security group must allow UDP 5060 and UDP 10000-10100 from the
+  # carrier, or calls fail with no audio and no error worth reading. That is a
+  # change outside this file.
+  livekit-sip:
+    image: livekit/sip:latest
+    restart: unless-stopped
+    environment:
+      SIP_CONFIG_BODY: |
+        api_key: ${LIVEKIT_API_KEY}
+        api_secret: ${LIVEKIT_API_SECRET}
+        ws_url: ws://livekit:7880
+        redis:
+          address: redis:6379
+        sip_port: 5060
+        rtp_port: 10000-10100
+        use_external_ip: true
+        logging:
+          level: info
+    ports:
+      - "5060:5060/udp"                # SIP signalling
+      - "10000-10100:10000-10100/udp"  # RTP — the actual audio
+    depends_on:
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
+    logging: *default-logging
 
   # ---------- the clock ----------
   # The reminder engine's tick, escalation and nightly top-up loops.

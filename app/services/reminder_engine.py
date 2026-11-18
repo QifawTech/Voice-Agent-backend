@@ -1077,15 +1077,23 @@ class ReminderEngine:
         self, session: AsyncSession, occurrence_id
     ) -> Occurrence | None:
         """
-        Load an occurrence with its reminder and person in one query.
+        Load an occurrence with its reminder, person and agent in one query.
 
         joinedload rather than letting the relationships lazy-load: a lazy load
         inside an async session raises, and a per-row extra round trip would
         triple the queries in a 500-reminder minute.
+
+        The agent joined in phase 3 for one reason: the call adapter needs the
+        voice settings, which live on the agent that owns the reminder. Without
+        it, every reminder call raised MissingGreenlet instead of ringing a
+        phone — the lazy load that cannot happen inside an async session.
         """
         result = await session.execute(
             select(Occurrence)
-            .options(joinedload(Occurrence.reminder).joinedload(Reminder.person))
+            .options(
+                joinedload(Occurrence.reminder).joinedload(Reminder.person),
+                joinedload(Occurrence.reminder).joinedload(Reminder.agent),
+            )
             .where(Occurrence.id == occurrence_id)
         )
         return result.unique().scalar_one_or_none()

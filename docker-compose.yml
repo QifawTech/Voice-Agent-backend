@@ -40,15 +40,60 @@ services:
     command: --dev --bind 0.0.0.0 --node-ip 127.0.0.1
     environment:
       LIVEKIT_KEYS: "devkey: secret"
+      # Required by SIP, and only by SIP. The SIP service and the LiveKit
+      # server find each other over Redis — without it, `livekit-sip` starts,
+      # looks healthy, and never receives a single dial request.
+      LIVEKIT_REDIS_ADDRESS: redis:6379
     ports:
       - "7880:7880"    # HTTP + WebSocket
       - "7881:7881"    # RTC over TCP
       - "50000-50060:50000-50060/udp"  # WebRTC media (UDP)
+    depends_on:
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:7880"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # ---------- outbound telephony (phase 3) ----------
+  #
+  # The bridge between LiveKit rooms and the phone network. The engine never
+  # talks to this container: it asks the LiveKit server for a SIP participant,
+  # and the server passes the request here over Redis.
+  #
+  # Only needed when working on reminder calls. Start it explicitly:
+  #     docker compose up -d livekit-sip
+  # Everything else — the restaurant widget, the reminder engine on email —
+  # runs exactly as before without it.
+  livekit-sip:
+    image: livekit/sip:latest
+    container_name: voice_agent_livekit_sip
+    restart: unless-stopped
+    environment:
+      # The image reads its whole configuration from this variable. Keys match
+      # the dev server above; a mismatch shows up as "unauthorized" in the SIP
+      # log and nowhere else.
+      SIP_CONFIG_BODY: |
+        api_key: devkey
+        api_secret: secret
+        ws_url: ws://livekit:7880
+        redis:
+          address: redis:6379
+        sip_port: 5060
+        rtp_port: 10000-10100
+        use_external_ip: false
+        logging:
+          level: info
+    ports:
+      - "5060:5060/udp"              # SIP signalling
+      - "10000-10100:10000-10100/udp"  # RTP — the actual audio
+    depends_on:
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
 
 volumes:
   postgres_data:

@@ -335,6 +335,7 @@ def create_app() -> FastAPI:
     from app.routes.sales import router as sales_router
     from app.routes.sales_catalog import router as sales_catalog_router
     from app.routes.sales_campaigns import router as sales_campaigns_router
+    from app.routes.sales_inbox import router as sales_inbox_router
 
     app.include_router(auth_router)
     app.include_router(tenant_router)
@@ -354,6 +355,7 @@ def create_app() -> FastAPI:
     app.include_router(sales_router)
     app.include_router(sales_catalog_router)
     app.include_router(sales_campaigns_router)
+    app.include_router(sales_inbox_router)
 
     logger.info("fastapi_app_created", routes=len(app.routes))
 

@@ -39,7 +39,7 @@ from datetime import datetime
 from sqlalchemy import func, select
 
 from app.logger import get_logger
-from app.models.sales import OUT_FAILED, SalesConversation, SalesMessage
+from app.models.sales import OUT_CANCELLED, OUT_FAILED, SalesConversation, SalesMessage, SalesSettings
 
 logger = get_logger(__name__)
 
@@ -50,6 +50,16 @@ _KEY = "sales:ctx:{agent}:{conversation}"
 
 def cache_key(agent_id, conversation_id) -> str:
     return _KEY.format(agent=agent_id, conversation=conversation_id)
+
+
+async def forget(redis, agent_id, conversation_id) -> None:
+    """Drop the cached context, so the next read rebuilds it from Postgres."""
+    if redis is None:
+        return
+    try:
+        await redis.delete(cache_key(agent_id, conversation_id))
+    except Exception as exc:  # noqa: BLE001 — the cache is only a shortcut
+        logger.warning("sales_context_cache_forget_failed", error=str(exc))
 
 
 def _customer_line(m: SalesMessage) -> str:
@@ -100,7 +110,7 @@ def render_one(m: SalesMessage) -> list[dict]:
         if m.kind == "reaction":
             return []
         return [{"role": "user", "content": _customer_line(m)}]
-    if m.status == OUT_FAILED:
+    if m.status in (OUT_FAILED, OUT_CANCELLED):
         return []  # never reached the customer
     out = [{"role": "assistant", "content": m.body if m.sender == "ai" else _business_line(m)}]
     note = _facts_note(m) if m.sender == "ai" else None
@@ -118,20 +128,19 @@ def render_history(rows: list[SalesMessage]) -> list[dict]:
     return [line for m in rows for line in render_one(m)]
 
 
-def _summary(conversation: SalesConversation, older_count: int, older_items: list[str]) -> str | None:
-    if older_count <= 0 and not conversation.captured_details and not conversation.open_questions:
-        return None
+def _summary(older_count: int, older_items: list[str], lead_lines: list[str]) -> str | None:
+    """
+    What the AI is reminded of beyond the recent messages. The customer's
+    details and open questions come from the lead and its escalations (phase
+    4), the same record the owner sees, so the two cannot disagree.
+    """
     lines = []
     if older_count > 0:
         lines.append(f"{older_count} earlier messages are not shown in full.")
     if older_items:
         lines.append("Items discussed earlier: " + ", ".join(older_items[-15:]) + ".")
-    if conversation.captured_details:
-        lines.append("Details the customer gave: " + json.dumps(conversation.captured_details, ensure_ascii=False))
-    if conversation.open_questions:
-        qs = [q.get("question", "") for q in conversation.open_questions[-5:]]
-        lines.append("Questions already passed to the owner: " + "; ".join(qs))
-    return " ".join(lines)
+    lines.extend(lead_lines)
+    return " ".join(lines) or None
 
 
 async def _count(db, agent_id, conversation_id) -> int:
@@ -233,8 +242,15 @@ async def load_context(db, redis, agent_id, conversation_id) -> tuple[dict, str]
         await db.execute(select(SalesConversation).where(SalesConversation.id == conversation_id,
                                                          SalesConversation.agent_id == agent_id))
     ).scalar_one()
+    from app.services.sales import leads
+    from app.services.sales.config import read_config
+
+    lead = await leads.current_lead(db, conversation)
+    open_qs = [e.question for e in await leads.open_escalations(db, agent_id, conversation_id)]
+    settings_row = await db.get(SalesSettings, agent_id)
+    lead_lines = leads.memory_lines(read_config(settings_row.config if settings_row else None), lead, open_qs)
     context = {
-        "summary": _summary(conversation, state["older_count"], state["older_items"]),
+        "summary": _summary(state["older_count"], state["older_items"], lead_lines),
         "messages": [line for e in state["entries"] for line in e["lines"]],
     }
     return context, source

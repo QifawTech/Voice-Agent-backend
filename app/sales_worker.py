@@ -35,6 +35,7 @@ from app.logger import get_logger, setup_logging
 from app.redis_client import close_redis, get_redis_sync, init_redis
 from app.services.sales import queue, workers
 from app.services.sales.outbound import mark_stale_sending
+from app.services.sales.notify import EmailNotifier
 from app.services.sales.processor import has_pending, process_conversation, sweep
 from app.services.sales.sender import MetaCloudSender
 
@@ -54,11 +55,13 @@ class WorkerStuck(RuntimeError):
 
 class SalesWorker:
     def __init__(self, *, redis, session_factory=async_session_factory, sender=None,
-                 name: str | None = None, llm=None) -> None:
+                 name: str | None = None, llm=None, notifier=None) -> None:
         self.redis = redis
         self.llm = llm  # None: the configured DeepSeek client
         self.session_factory = session_factory
         self.sender = sender or MetaCloudSender()
+        # Owner emails about new open questions (off per business unless set).
+        self.notifier = notifier if notifier is not None else EmailNotifier()
         self.name = name or workers.worker_id()
         self._stopping = asyncio.Event()
 
@@ -69,7 +72,7 @@ class SalesWorker:
             return False
         try:
             await process_conversation(self.session_factory, conversation_id, sender=self.sender,
-                                       redis=self.redis, llm=self.llm)
+                                       redis=self.redis, llm=self.llm, notifier=self.notifier)
         except Exception as exc:  # noqa: BLE001 — one bad chat must not stop the worker
             logger.exception("sales_conversation_failed",
                              conversation_id=conversation_id, error=str(exc))

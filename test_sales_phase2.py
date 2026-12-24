@@ -260,8 +260,21 @@ class Chat:
                 .order_by(SalesMessage.created_at, SalesMessage.id))).scalars().all()
 
     async def conversation(self):
+        # Phase 4 moved the captured details into the chat's lead and the
+        # owner's questions into escalations. The checks below still read
+        # them as captured_details / open_questions, from those records.
+        from app.services.sales import leads
+
         async with async_session_factory() as db:
-            return await db.get(SalesConversation, self.conversation_id)
+            conv = await db.get(SalesConversation, self.conversation_id)
+            lead = await leads.current_lead(db, conv)
+            details = {k: v["value"] for k, v in ((lead.fields if lead else None) or {}).items()}
+            questions = [{"question": e.question, "reason": e.reason}
+                         for e in await leads.open_escalations(db, conv.agent_id, conv.id)]
+            db.expunge(conv)
+        conv.captured_details = details
+        conv.open_questions = questions
+        return conv
 
 
 # ================================================================ data, through the real API

@@ -28,16 +28,15 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select
 
 from app.models.sales import SalesMedia, SalesOffer
 from app.services.sales import catalog
 from app.services.sales.config import SalesConfig
+from app.services.sales.leads import coerce_value, stated_by_customer
 
 MAX_MEDIA_PER_TURN = 3
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 @dataclass
@@ -49,6 +48,12 @@ class TurnEffects:
     tool_results: list = field(default_factory=list)
     media_ids: list[str] = field(default_factory=list)
     captured: dict = field(default_factory=dict)
+    # Per captured key: "customer" when the value is in the customer's own
+    # words this turn, else "ai" (the assistant's reading of them).
+    captured_source: dict = field(default_factory=dict)
+    # Items the customer asked about one by one (looked up, or photos sent),
+    # in order: id -> name. A search result list is not interest in each item.
+    focused: dict = field(default_factory=dict)
     escalation: dict | None = None
     calls: list[str] = field(default_factory=list)
 
@@ -62,7 +67,8 @@ def _schema(name: str, description: str, properties: dict, required: list[str] |
 
 
 class SalesTools:
-    def __init__(self, db, *, agent_id, cfg: SalesConfig, now: datetime, campaign=None) -> None:
+    def __init__(self, db, *, agent_id, cfg: SalesConfig, now: datetime, campaign=None,
+                 customer_texts: list[str] | None = None) -> None:
         self._db = db
         self._agent_id = agent_id  # fixed here; never taken from the AI
         self._cfg = cfg
@@ -70,6 +76,8 @@ class SalesTools:
         # The live campaign this chat is in (campaigns.CampaignContext), fixed
         # here too: the AI cannot name a campaign to unlock its prices.
         self._campaign = campaign
+        # This turn's customer messages: where a detail's source is decided.
+        self._customer_texts = list(customer_texts or [])
         self.effects = TurnEffects()
 
     # ------------------------------------------------------------ schemas
@@ -77,10 +85,7 @@ class SalesTools:
     def definitions(self) -> list[dict]:
         kinds = ", ".join(self._cfg.offering_kinds)
         attrs = ", ".join(f"{a.key} ({a.label})" for a in self._cfg.offering_attributes) or "none defined"
-        fields = {
-            f.key: {"description": f"{f.label}. {f.description_for_ai}".strip()}
-            for f in self._cfg.lead_fields
-        }
+        fields = {f.key: _field_schema(f) for f in self._cfg.lead_fields}
         defs = [
             _schema(
                 "search_offerings",
@@ -131,7 +136,8 @@ class SalesTools:
             defs.append(_schema(
                 "save_customer_details",
                 "Save details the customer has clearly told you. Only these keys exist: "
-                + ", ".join(fields) + ". Do not guess values.",
+                + ", ".join(fields) + ". Do not guess values, and do not save what the customer "
+                "only asked about. Dates as YYYY-MM-DD.",
                 {"details": {"type": "object", "properties": fields, "additionalProperties": False}},
                 ["details"],
             ))
@@ -214,6 +220,7 @@ class SalesTools:
         ).scalars().all()
         fact["photos_available"] = len(photos)
         self._remember([fact])
+        self.effects.focused[str(o.id)] = o.name
         return fact
 
     async def _info(self, args: dict) -> dict:
@@ -250,6 +257,7 @@ class SalesTools:
         room = MAX_MEDIA_PER_TURN - len(self.effects.media_ids)
         chosen = [str(i) for i in ids if str(i) not in self.effects.media_ids][:max(room, 0)]
         self.effects.media_ids.extend(chosen)
+        self.effects.focused[str(o.id)] = o.name
         if not chosen:
             return {"sent": 0, "note": "No photos are saved for this item. Say so; do not promise any."}
         return {"sent": len(chosen), "note": "They will be sent with your reply."}
@@ -274,52 +282,30 @@ class SalesTools:
                 refused[key] = "not a detail this business collects"
                 continue
             try:
-                saved[key] = _coerce(d, value)
+                saved[key] = coerce_value(d, value)
             except ValueError as exc:
                 refused[key] = str(exc)
         self.effects.captured.update(saved)
+        for key, value in saved.items():
+            self.effects.captured_source[key] = (
+                "customer" if stated_by_customer(defs[key], value, self._customer_texts) else "ai")
         out: dict = {"saved": list(saved)}
         if refused:
             out["refused"] = refused
         return out
 
 
-def _coerce(d, value):
-    if value is None or value == "":
-        raise ValueError("empty")
-    t = d.type
-    if t in ("number", "money"):
-        try:
-            num = Decimal(str(value).replace(",", "").replace("₹", "").strip())
-        except InvalidOperation:
-            raise ValueError("not a number") from None
-        return int(num) if num == num.to_integral_value() else float(num)
-    if t == "boolean":
-        if isinstance(value, bool):
-            return value
-        raise ValueError("must be true or false")
-    if t == "choice":
-        match = next((o for o in d.options if o.casefold() == str(value).casefold()), None)
-        if match is None:
-            raise ValueError("must be one of: " + ", ".join(d.options))
-        return match
-    if t == "multi_choice":
-        items = value if isinstance(value, list) else [value]
-        out = []
-        for item in items:
-            match = next((o for o in d.options if o.casefold() == str(item).casefold()), None)
-            if match is None:
-                raise ValueError("must be from: " + ", ".join(d.options))
-            out.append(match)
-        return out
-    if t == "email":
-        v = str(value).strip()
-        if not _EMAIL_RE.match(v):
-            raise ValueError("not an email address")
-        return v
-    if t == "phone":
-        digits = "".join(ch for ch in str(value) if ch.isdigit())
-        if not 8 <= len(digits) <= 15:
-            raise ValueError("not a phone number")
-        return digits
-    return str(value).strip()[:300]
+def _field_schema(f) -> dict:
+    """A lead field as JSON schema: the model is told the type, and the value is checked again on save."""
+    desc = f"{f.label}. {f.description_for_ai}".strip()
+    if f.type in ("number", "money"):
+        return {"type": "number", "description": desc}
+    if f.type == "boolean":
+        return {"type": "boolean", "description": desc}
+    if f.type == "choice":
+        return {"type": "string", "enum": list(f.options), "description": desc}
+    if f.type == "multi_choice":
+        return {"type": "array", "items": {"type": "string", "enum": list(f.options)}, "description": desc}
+    if f.type == "date":
+        return {"type": "string", "description": desc + " As YYYY-MM-DD."}
+    return {"type": "string", "description": desc}

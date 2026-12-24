@@ -52,6 +52,15 @@ class ConversationView(BaseModel):
     campaign_name: str | None = None
     acquisition_source: str | None = None
     acquisition_campaign_id: UUID | None = None
+    # Phase 4: the inbox list.
+    lead_id: UUID | None = None
+    lead_stage: str | None = None
+    lead_stage_label: str | None = None
+    lead_stage_kind: str | None = None
+    open_questions: int = 0
+    taken_over_at: datetime | None = None
+    last_message: str | None = None
+    last_message_at: datetime | None = None
 
 
 class MessageView(BaseModel):
@@ -73,6 +82,9 @@ class MessageView(BaseModel):
     saved_message_name: str | None = None
     tapped_button_id: str | None = None
     facts: list[dict] = Field(default_factory=list)
+    # Phase 4: who sent a manual reply, and why an automatic one was withdrawn.
+    sent_by: str | None = None
+    error_code: str | None = None
 
 
 class SimulateRequest(BaseModel):
@@ -278,6 +290,9 @@ class CampaignStats(BaseModel):
     replies_sent: int
     needed_human: int
     ignored_arrivals: int
+    # Phase 4: leads this campaign brought, and how many a person marked won.
+    leads: int = 0
+    confirmed_conversions: int = 0
 
 
 class CampaignAnalytics(BaseModel):
@@ -286,4 +301,211 @@ class CampaignAnalytics(BaseModel):
     definitions: dict[str, str]
     campaigns: list[CampaignStats]
     not_from_campaigns: CampaignStats
+    note: str
+
+
+# ---------------------------------------------------------------- phase 4: leads and inbox
+
+
+class LeadFieldView(BaseModel):
+    key: str
+    label: str
+    type: str
+    role: str | None = None
+    options: list[str] = Field(default_factory=list)
+    required_to_qualify: bool = False
+    value: object | None = None
+    # ai: the assistant's reading. customer: in the customer's own words.
+    # owner: set or confirmed by a person. None: no value yet.
+    source: str | None = None
+    at: str | None = None
+    by: str | None = None
+    suggestion: dict | None = None
+
+
+class EscalationView(BaseModel):
+    id: UUID
+    conversation_id: UUID
+    lead_id: UUID | None
+    question: str
+    reason_code: str
+    reason: str
+    status: str
+    times_raised: int
+    first_raised_at: datetime
+    last_raised_at: datetime
+    notify_status: str
+    resolved_at: datetime | None
+    resolved_by_name: str
+    resolution_note: str
+
+
+class NoteView(BaseModel):
+    id: UUID
+    author_name: str
+    body: str
+    created_at: datetime
+
+
+class ActivityView(BaseModel):
+    id: UUID
+    at: datetime
+    actor: str
+    actor_name: str
+    kind: str
+    data: dict
+
+
+class LeadView(BaseModel):
+    id: UUID
+    conversation_id: UUID
+    contact_id: UUID
+    customer_name: str | None
+    customer_number: str
+    opted_out: bool
+    title: str
+    stage: str
+    stage_label: str
+    stage_kind: str
+    owner_only_stage: bool
+    fields: list[LeadFieldView]
+    offerings: list[dict]
+    source: str
+    first_campaign: dict | None
+    current_campaign: dict | None
+    acquisition_source: str | None
+    acquisition_campaign: dict | None
+    assigned_user: dict | None
+    created_by: str
+    is_returning: bool
+    previous_lead_id: UUID | None
+    last_interaction_at: datetime | None
+    qualified: bool | None
+    qualified_at: datetime | None
+    won_at: datetime | None
+    won_value: Decimal | None
+    won_note: str
+    lost_at: datetime | None
+    lost_reason: str
+    closed_at: datetime | None
+    created_at: datetime
+    summary: str
+    open_questions: list[EscalationView] = Field(default_factory=list)
+
+
+class LeadDetail(LeadView):
+    activities: list[ActivityView] = Field(default_factory=list)
+    notes: list[NoteView] = Field(default_factory=list)
+
+
+class ReplyPermission(BaseModel):
+    allowed: bool
+    code: str | None = None
+    reason: str
+    opted_out: bool
+    window_closes_at: datetime | None = None
+
+
+class ConversationDetail(BaseModel):
+    conversation: ConversationView
+    lead: LeadView | None
+    escalations: list[EscalationView]
+    notes: list[NoteView]
+    reply: ReplyPermission
+    taken_over_by_name: str | None = None
+    other_leads: list[dict] = Field(default_factory=list)
+
+
+class ManualReplyIn(BaseModel):
+    kind: str = Field(pattern="^(text|media|saved)$")
+    text: str | None = Field(default=None, max_length=4096)
+    media_id: UUID | None = None
+    saved_message_id: UUID | None = None
+    # Made by the browser for each send: the same id twice is one message.
+    client_id: str = Field(min_length=8, max_length=120)
+
+
+class ManualReplyResult(BaseModel):
+    message: MessageView
+    took_over: bool
+    note: str
+
+
+class NoteIn(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+
+
+class StageIn(BaseModel):
+    stage: str = Field(min_length=1, max_length=40)
+    note: str = Field(default="", max_length=2000)
+    # For a won stage: what the sale was worth, if the owner wants to record it.
+    won_value: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+
+
+class LeadPatch(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    # A user id from this business's account, or None to unassign. Leave
+    # out to keep as is.
+    assigned_user_id: UUID | None = None
+    unassign: bool = False
+    # key -> value; None clears it. Saved as the owner's (confirmed) value.
+    fields: dict = Field(default_factory=dict)
+    # Keys whose current value the owner confirms as correct.
+    confirm: list[str] = Field(default_factory=list)
+    # Keys whose suggestion the owner accepts or dismisses.
+    accept_suggestions: list[str] = Field(default_factory=list)
+    dismiss_suggestions: list[str] = Field(default_factory=list)
+    offering_ids: list[UUID] | None = None
+
+
+class LeadCreate(BaseModel):
+    conversation_id: UUID
+    title: str = Field(default="", max_length=200)
+    offering_ids: list[UUID] = Field(default_factory=list)
+
+
+class ResolveIn(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+
+class TeamMember(BaseModel):
+    id: UUID
+    name: str
+    email: str
+
+
+class StageCount(BaseModel):
+    stage: str
+    label: str
+    kind: str
+    leads: int
+
+
+class CampaignLeadStats(BaseModel):
+    campaign_id: UUID | None
+    name: str
+    leads: int
+    qualified: int
+    won: int
+    lost: int
+    conversion_rate: float | None
+
+
+class LeadAnalytics(BaseModel):
+    since: datetime
+    until: datetime
+    total_leads: int
+    new_leads: int
+    returning_leads: int
+    qualified_leads: int | None
+    needs_attention: int
+    open_leads: int
+    won: int
+    lost: int
+    won_value_recorded: Decimal | None
+    won_with_value: int
+    conversion_rate: float | None
+    by_stage: list[StageCount]
+    by_campaign: list[CampaignLeadStats]
+    definitions: dict[str, str]
     note: str

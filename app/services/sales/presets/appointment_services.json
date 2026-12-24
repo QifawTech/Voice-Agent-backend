@@ -9,7 +9,7 @@
       {"key": "mode", "label": "Where", "type": "choice", "options": ["At our place", "At your place", "Online"]}
     ],
     "lead_fields": [
-      {"key": "service_wanted", "label": "Service", "type": "text",
+      {"key": "service_wanted", "role": "requirements", "label": "Service", "type": "text",
        "description_for_ai": "The service they want.", "required_to_qualify": true},
       {"key": "preferred_slot", "label": "Preferred day and time", "type": "text",
        "description_for_ai": "The day and time they ask for, in their words. Never confirm it; only the team can."}

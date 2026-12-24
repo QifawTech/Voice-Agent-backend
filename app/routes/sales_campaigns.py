@@ -348,9 +348,12 @@ DEFINITIONS = {
                     "answer, a request for a human, a broken button).",
     "ignored_arrivals": "Messages carrying the code or ad while the campaign was not live (not started, ended, "
                         "paused or archived). These customers got the default assistant and no campaign offer.",
+    "leads": "Leads opened in the period whose visit came through this campaign (the campaign that brought THAT "
+             "lead; a customer's first-ever source is kept separately and never changes).",
+    "confirmed_conversions": "Of those leads, the ones a person has marked won. The assistant never marks a sale.",
 }
-NOTE = ("Enquiries are not sales. Purchases and conversions come in phase 4. Ad impressions, link clicks, ad spend "
-        "and return on spend are not known here and are not shown.")
+NOTE = ("Enquiries are not sales. A conversion counts only when a person marks the lead won. Ad impressions, "
+        "link clicks, ad spend and return on spend are not known here and are not shown.")
 
 
 @router.get("/campaign-analytics", response_model=CampaignAnalytics)
@@ -428,6 +431,15 @@ async def compute_analytics(db, agent_id, *, since=None, until=None) -> tuple[li
         select(A.campaign_id, func.count(distinct(A.conversation_id)))
         .where(A.agent_id == agent_id, *(_window(A.at, since, until))).group_by(A.campaign_id))).all())
 
+    from app.models.sales import SalesLead
+
+    L = SalesLead
+    lead_rows = (await db.execute(
+        select(L.first_campaign_id, func.count(), func.count().filter(L.stage_kind == "won"))
+        .where(L.agent_id == agent_id, *(_window(L.created_at, since, until)))
+        .group_by(L.first_campaign_id))).all()
+    lead_counts = {r[0]: (r[1], r[2]) for r in lead_rows}
+
     out = []
     for c in campaigns:
         n_enq, n_unique = enquiries.get(c.id, (0, 0))
@@ -437,10 +449,12 @@ async def compute_analytics(db, agent_id, *, since=None, until=None) -> tuple[li
             unique_customers=n_unique, new_customers=n_new, returning_customers=max(n_unique - n_new, 0),
             engaged_conversations=engaged.get(c.id, 0), messages_from_customers=inbound.get(c.id, 0),
             replies_sent=replies.get(c.id, 0), needed_human=human.get(c.id, 0),
-            ignored_arrivals=ignored.get(c.id, 0)))
+            ignored_arrivals=ignored.get(c.id, 0), leads=lead_counts.get(c.id, (0, 0))[0],
+            confirmed_conversions=lead_counts.get(c.id, (0, 0))[1]))
     direct = CampaignStats(
         campaign_id=None, name="Not from a campaign", code=None, state=None, enquiries=0, unique_customers=0,
         new_customers=0, returning_customers=0, engaged_conversations=0,
         messages_from_customers=inbound.get(None, 0), replies_sent=replies.get(None, 0),
-        needed_human=human.get(None, 0), ignored_arrivals=0)
+        needed_human=human.get(None, 0), ignored_arrivals=0, leads=lead_counts.get(None, (0, 0))[0],
+        confirmed_conversions=lead_counts.get(None, (0, 0))[1])
     return out, direct

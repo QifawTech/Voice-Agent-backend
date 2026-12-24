@@ -36,6 +36,14 @@ the other ways a reply can sound sure and be wrong:
     lookup this turn said anything on that topic, unless the reply is only
     saying the team will check.
 
+A booking, order or payment the assistant cannot know about
+------------------------------------------------------------
+"Your booking is confirmed" or "we have received your payment" would be a
+promise from the business. The assistant has no lookup that could know
+either: bookings and payments are confirmed by a person (or, later, a
+connected system). So such a sentence is always refused, unless it is only
+saying what will happen ("once payment is received, we will confirm").
+
 What this does NOT do: it cannot prove a sentence true. It reads words and
 numbers, mostly in English and Tanglish; a claim written in Tamil script
 with no number in it can pass. It lowers the chance of a confident wrong
@@ -225,6 +233,37 @@ def _has(text: str, words) -> bool:
     return False
 
 
+_COMMIT_NOUNS = (r"(?:booking|order|appointment|reservation|admission|enrol?ment|registration|membership|"
+                 r"slot|seat|site visit|visit|demo|consultation|payment|advance|deposit|amount|purchase)")
+_COMMITMENT_RES = (
+    re.compile(r"\b" + _COMMIT_NOUNS + r"\b[^.!?\n]{0,40}?\b(?:is|has been|have been|was|are|got)\s+(?:now\s+|all\s+)?"
+               r"(?:confirmed|booked|reserved|received|done|completed|successful|processed|approved|placed)\b",
+               re.IGNORECASE),
+    re.compile(r"\b(?:i|we)(?:'ve| have)?\s+(?:now\s+)?(?:confirmed|booked|reserved|blocked|scheduled)\b", re.IGNORECASE),
+    re.compile(r"\b(?:i|we)(?:'ve| have)?\s+(?:now\s+)?(?:received|got)\s+(?:your\s+|the\s+)?"
+               r"(?:payment|amount|money|transfer|advance|deposit)\b", re.IGNORECASE),
+    re.compile(r"\byou(?:'re| are)\s+(?:now\s+|all\s+)?(?:enrolled|admitted|booked|registered|confirmed)\b", re.IGNORECASE),
+)
+# Saying what WILL happen is not a claim that it has.
+_CONDITIONAL = ("once ", "after ", "when ", "if ", "until ", "will be", "can be", "would be", "to confirm",
+                "before ", "as soon as")
+
+
+def commitment_claims(reply: str) -> list[str]:
+    """Sentences that say a booking, order or payment is already confirmed."""
+    out = []
+    for seg in (s for s in _SEGMENT_RE.split(reply or "") if s and s.strip()):
+        low = seg.casefold()
+        if any(w in low for w in _CONDITIONAL):
+            continue
+        for rx in _COMMITMENT_RES:
+            m = rx.search(seg)
+            if m:
+                out.append(f"'{m.group(0).strip()}', which only the business can confirm")
+                break
+    return out
+
+
 def check_reply(reply: str, *, allowed_sources: list, tool_results: list | None = None,
                 customer_texts: list[str] | None = None, escalated: bool = False,
                 known_offer_names: list[str] | None = None) -> GuardResult:
@@ -248,6 +287,8 @@ def check_reply(reply: str, *, allowed_sources: list, tool_results: list | None 
         n = _dec(m.group(1))
         if n is not None and n.normalize() not in allowed:
             bad.append(f"the time '{m.group(0).strip()}'")
+
+    bad.extend(commitment_claims(reply))
 
     if tool_results is None:
         return GuardResult(not bad, bad)

@@ -76,6 +76,9 @@ OUT_DELIVERED = "delivered"
 OUT_READ = "read"
 OUT_FAILED = "failed"
 OUT_UNCERTAIN = "uncertain"
+# Written down, then withdrawn before it was handed to WhatsApp: the owner
+# took the chat over while an automatic reply was waiting. Never sent.
+OUT_CANCELLED = "cancelled"
 
 # A later status may replace an earlier one, never the other way round: Meta's
 # "delivered" can arrive after "read" and must not undo it.
@@ -231,6 +234,20 @@ class SalesConversation(Base):
         DateTime(timezone=True), nullable=True
     )
     unread_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Phase 4: who took the chat over and when. `mode` says whether it is
+    # still taken over; these say by whom, for the inbox and the history.
+    taken_over_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    taken_over_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
+    # The lead the assistant writes this chat's details into. A customer can
+    # have more than one lead (the owner may open a second opportunity), but
+    # one chat feeds one lead at a time.
+    lead_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_leads.id", ondelete="SET NULL", use_alter=True,
+                                       name="fk_sales_conversations_lead"),
+        nullable=True,
+    )
     needs_attention: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     attention_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -633,3 +650,228 @@ class SalesAttentionEvent(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (Index("ix_sales_attention_events_agent", "agent_id", "campaign_id", "at"),)
+
+
+# ================================================================ phase 4: leads
+#
+# The problem: Priya asked about a maroon silk saree under ₹5,000 and said
+# she would visit on Saturday. In phase 2 that lived in a loose JSON blob on
+# the chat. The owner could not see "who is close to buying", could not move
+# her along their own sales steps, and nothing recorded who changed what.
+#
+# A lead is one sales opportunity with one customer: what they want, how
+# far along it is (the business's own stages), who is handling it, and a
+# history of every change. Nothing here names an industry: the details are
+# the business's own lead fields, the stages its own pipeline.
+
+LEAD_CREATED_BY = ("auto", "owner", "backfill")
+# Where a lead detail came from, weakest to strongest:
+#   ai        the assistant's reading of what the customer said ("flat" ->
+#             Apartment, "next Sunday" -> a date). Worth a look.
+#   customer  the customer's own words, found as written in their message.
+#   owner     set or confirmed by a person in the dashboard. The assistant
+#             never overwrites it.
+DETAIL_SOURCES = ("ai", "customer", "owner")
+ESCALATION_REASONS = (
+    "no_answer",          # the assistant did not have the answer
+    "asked_for_person",   # the customer asked for a person, or a button said so
+    "unverified_reply",   # the reply had claims the checks could not verify
+    "prices_changed",     # prices changed while the assistant was answering
+    "ai_unavailable",     # the AI was off, failed or over its daily cap
+    "opted_out_support",  # an opted-out customer wrote in
+    "setup_problem",      # a button points at something deleted, and similar
+    "other",
+)
+
+
+class SalesLead(Base):
+    """One sales opportunity with one customer of one business."""
+
+    __tablename__ = "sales_leads"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
+    )
+    contact_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_contacts.id", ondelete="CASCADE"), nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    # A short name for the opportunity ("Maroon silk saree"). Optional.
+    title: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+
+    # A key from the business's own pipeline, and that stage's kind at the
+    # time (open | won | lost), so counts survive a renamed stage.
+    stage: Mapped[str] = mapped_column(String(40), nullable=False)
+    stage_kind: Mapped[str] = mapped_column(String(10), nullable=False, default="open")
+    stage_changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # {field key: {"value": ..., "source": ai|customer|owner, "at": iso,
+    #  "message_id": str|None, "by": name|None}}. Keys are the business's
+    # lead fields; values are checked against each field's type.
+    fields: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Values the assistant read that disagree with something stronger (the
+    # owner's confirmed value, or the customer's own words). Kept for the
+    # owner to accept or ignore; never applied by themselves.
+    suggestions: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Offering ids the customer asked about, in order. Read with the agent
+    # filter, so a deleted offering simply drops out.
+    offering_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+
+    # How this customer first ever reached the business is on the contact
+    # (acquisition_*). These say which campaign brought THIS opportunity, and
+    # the latest campaign the customer came through while it was open.
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default="direct")  # campaign|direct
+    first_campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_campaigns.id", ondelete="SET NULL"), nullable=True
+    )
+    current_campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_campaigns.id", ondelete="SET NULL"), nullable=True
+    )
+
+    assigned_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by: Mapped[str] = mapped_column(String(10), nullable=False, default="auto")
+    # A returning customer: their earlier opportunity was already closed.
+    previous_lead_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_leads.id", ondelete="SET NULL"), nullable=True
+    )
+    is_returning: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    last_interaction_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # First moment every "required to qualify" field had a value.
+    qualified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Conversion: only ever set by a person (or, later, a connected system).
+    won_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    won_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
+    # The amount the owner says the sale was worth. Optional, never estimated.
+    won_value: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    won_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    lost_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lost_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_sales_leads_agent_stage", "agent_id", "stage_kind", "stage"),
+        Index("ix_sales_leads_agent_created", "agent_id", "created_at"),
+        Index("ix_sales_leads_contact", "agent_id", "contact_id"),
+        # At most one automatically opened, still-open lead per customer. A
+        # second message, a redelivered webhook or two workers can never open
+        # a duplicate. The owner may still open more by hand.
+        Index("uq_sales_leads_one_open_auto", "agent_id", "contact_id", unique=True,
+              postgresql_where="closed_at IS NULL AND created_by IN ('auto', 'backfill')"),
+    )
+
+
+class SalesLeadActivity(Base):
+    """One thing that happened to a lead. Append-only: the lead's history."""
+
+    __tablename__ = "sales_lead_activities"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
+    )
+    lead_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_leads.id", ondelete="CASCADE"), nullable=False
+    )
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # ai | rule | owner | customer | system
+    actor: Mapped[str] = mapped_column(String(10), nullable=False)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    # created | detail | suggestion | stage | qualified | interest | campaign
+    # | assigned | note | escalated | resolved | taken_over | resumed | won
+    # | lost | reopened | migrated
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    data: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+
+    __table_args__ = (Index("ix_sales_lead_activities_lead", "lead_id", "at"),)
+
+
+class SalesEscalation(Base):
+    """
+    A question the assistant passed to a person, until someone resolves it.
+
+    The same unresolved question asked again is the same escalation (its
+    count goes up), so the owner is told once, not once per message.
+    """
+
+    __tablename__ = "sales_escalations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    lead_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_leads.id", ondelete="SET NULL"), nullable=True
+    )
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    reason_code: Mapped[str] = mapped_column(String(30), nullable=False, default="other")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # What makes two escalations "the same issue": the reason and the
+    # question, normalised. Unique among OPEN ones of a chat.
+    dedupe_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="open")  # open | resolved
+    times_raised: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    first_raised_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_raised_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # The owner notification: claimed before sending, so it goes at most once.
+    notify_status: Mapped[str] = mapped_column(String(12), nullable=False, default="pending")
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notify_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolved_by_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    resolution_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    __table_args__ = (
+        Index("ix_sales_escalations_agent", "agent_id", "status", "last_raised_at"),
+        Index("uq_sales_escalations_open", "conversation_id", "dedupe_key", unique=True,
+              postgresql_where="status = 'open'"),
+    )
+
+
+class SalesNote(Base):
+    """An internal note on a chat (and its lead). Never sent to the customer."""
+
+    __tablename__ = "sales_notes"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    lead_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_leads.id", ondelete="SET NULL"), nullable=True
+    )
+    author_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
+    author_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+
+    __table_args__ = (Index("ix_sales_notes_conversation", "conversation_id", "created_at"),)

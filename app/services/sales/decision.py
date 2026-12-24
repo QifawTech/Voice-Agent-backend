@@ -167,7 +167,7 @@ class TappedButton:
 
 @dataclass(frozen=True)
 class Action:
-    type: Literal["send_text", "send_saved", "send_media", "send_link", "opt_out", "flag", "ask_ai"]
+    type: Literal["send_text", "send_saved", "send_media", "send_link", "opt_out", "opt_in", "flag", "ask_ai"]
     text: str | None = None
     dedupe_key: str | None = None
     reason: str | None = None
@@ -176,6 +176,8 @@ class Action:
     url: str | None = None
     instructions: str | None = None
     fold_in_welcome: bool = False
+    # For a flag: why, as one of models.sales.ESCALATION_REASONS.
+    code: str = "other"
 
 
 def is_new_conversation(cfg: SalesConfig, state: ChatState, msg: Incoming) -> bool:
@@ -204,7 +206,7 @@ def _ai_or_fallback(cfg: SalesConfig, state: ChatState, msg: Incoming, *, reason
                        dedupe_key=f"ai:{msg.id}")]
     return [
         Action("send_text", text=_fill(cfg, state, cfg.fallback_message), dedupe_key=f"fallback:{msg.id}"),
-        Action("flag", reason=reason),
+        Action("flag", reason=reason, code="ai_unavailable"),
     ]
 
 
@@ -227,7 +229,7 @@ def _button_actions(cfg: SalesConfig, state: ChatState, msg: Incoming, button: T
     if kind == "request_human":
         return [
             Action("send_text", text=_fill(cfg, state, a.get("text") or cfg.escalation_message), dedupe_key=key),
-            Action("flag", reason=f"Tapped “{button.title}”: wants to talk to someone."),
+            Action("flag", reason=f"Tapped “{button.title}”: wants to talk to someone.", code="asked_for_person"),
         ]
     if kind == "opt_out":
         if state.opted_out:
@@ -236,7 +238,7 @@ def _button_actions(cfg: SalesConfig, state: ChatState, msg: Incoming, button: T
         if cfg.stop_reply:
             out.append(Action("send_text", text=_fill(cfg, state, cfg.stop_reply), dedupe_key=f"stop:{msg.id}"))
         return out
-    return [Action("flag", reason=f"Tapped “{button.title}”, which has no action set.")]
+    return [Action("flag", reason=f"Tapped “{button.title}”, which has no action set.", code="setup_problem")]
 
 
 def decide(cfg: SalesConfig, state: ChatState, msg: Incoming, button: TappedButton | None = None) -> list[Action]:
@@ -263,7 +265,7 @@ def decide(cfg: SalesConfig, state: ChatState, msg: Incoming, button: TappedButt
             return out
         # Support, not marketing: nothing automatic goes out, and the AI is
         # not run (its answer could never be sent). A person is told.
-        return [] if state.mode == "human" else [Action("flag", reason=OPTED_OUT_SUPPORT)]
+        return [] if state.mode == "human" else [Action("flag", reason=OPTED_OUT_SUPPORT, code="opted_out_support")]
 
     if state.mode == "human":
         return []
@@ -281,7 +283,7 @@ def decide(cfg: SalesConfig, state: ChatState, msg: Incoming, button: TappedButt
         actions: list[Action] = []
         if new:
             actions.append(_welcome(cfg, state, msg))
-        actions.append(Action("flag", reason=f"Sent {_KIND_WORDS.get(msg.kind, 'a message')}."))
+        actions.append(Action("flag", reason=f"Sent {_KIND_WORDS.get(msg.kind, 'a message')}.", code="no_answer"))
         if not new:
             actions.append(Action("send_text", text=_fill(cfg, state, cfg.fallback_message),
                                   dedupe_key=f"fallback:{msg.id}"))
@@ -290,7 +292,7 @@ def decide(cfg: SalesConfig, state: ChatState, msg: Incoming, button: TappedButt
     if new and looks_like_greeting(msg.text, state.prefilled):
         return [_welcome(cfg, state, msg)]
     if new and not cfg.ai_enabled:
-        return [_welcome(cfg, state, msg), Action("flag", reason="Asked something and is waiting for an answer.")]
+        return [_welcome(cfg, state, msg), Action("flag", reason="Asked something and is waiting for an answer.", code="ai_unavailable")]
     return _ai_or_fallback(cfg, state, msg, reason="Asked something and is waiting for an answer.",
                            fold_in_welcome=new)
 

@@ -54,6 +54,11 @@ class FieldDef(BaseModel):
     # Read by the AI in phase 2: what this field means and how to ask for it.
     description_for_ai: str = Field(default="", max_length=300)
     required_to_qualify: bool = False
+    # Lead fields only: which common slot this field fills, so the inbox and
+    # analytics can show "budget" or "expected date" for any business without
+    # knowing its words. A builder's "Budget" and a college's "Fee budget"
+    # are both role "budget". At most one field per role.
+    role: Literal["budget", "expected_date", "requirements"] | None = None
 
     @field_validator("key")
     @classmethod
@@ -62,6 +67,10 @@ class FieldDef(BaseModel):
 
     @model_validator(mode="after")
     def _options(self) -> "FieldDef":
+        roles = {"budget": ("money", "number"), "expected_date": ("date",), "requirements": ("text",)}
+        if self.role and self.type not in roles[self.role]:
+            raise ValueError(f"'{self.label}' is the {self.role.replace('_', ' ')}, so it must be "
+                             + " or ".join(roles[self.role]) + ".")
         if self.type in ("choice", "multi_choice") and not self.options:
             raise ValueError(f"'{self.label}' is a choice, so it needs at least one option.")
         if self.type not in ("choice", "multi_choice") and self.options:
@@ -193,6 +202,17 @@ class SalesConfig(BaseModel):
     lead_fields: list[FieldDef] = Field(default_factory=list, max_length=30)
     pipeline_stages: list[StageDef] = Field(default_factory=lambda: list(_DEFAULT_STAGES))
     qualification_rules: list[QualificationRule] = Field(default_factory=list, max_length=20)
+    # ---- phase 4: escalations and owner notifications
+    # Whether a question the assistant cannot answer pauses the assistant for
+    # that chat until a person resumes it. Off: the assistant keeps answering
+    # the customer's other questions while the owner deals with this one.
+    pause_ai_on_escalation: bool = False
+    # Email the owner when a new question needs a person. Sent once per open
+    # question, never for a repeat of the same one. Uses this agent's own
+    # mailbox (Channel config), else the platform's.
+    notify_on_escalation: bool = False
+    notify_email: str = Field(default="", max_length=254)
+
     # What a campaign can be for (phase 3). Stored per business.
     campaign_objectives: list[ObjectiveDef] = Field(
         default_factory=lambda: list(_DEFAULT_OBJECTIVES), min_length=1, max_length=20
@@ -207,6 +227,9 @@ class SalesConfig(BaseModel):
     @model_validator(mode="after")
     def _consistent(self) -> "SalesConfig":
         _unique([f.key for f in self.lead_fields], "lead field")
+        _unique([f.role for f in self.lead_fields if f.role], "lead field role")
+        if self.notify_on_escalation and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", self.notify_email or ""):
+            raise ValueError("To email the owner about questions, give a valid email address.")
         _unique([f.key for f in self.offering_attributes], "offering attribute")
         _unique([o.key for o in self.campaign_objectives], "campaign objective")
         stage_keys = [s.key for s in self.pipeline_stages]
@@ -235,6 +258,16 @@ class SalesConfig(BaseModel):
 
     def first_stage(self) -> str:
         return next(s.key for s in self.pipeline_stages if s.kind == "open")
+
+    def stage(self, key: str) -> "StageDef | None":
+        return next((s for s in self.pipeline_stages if s.key == key), None)
+
+    def stage_index(self, key: str) -> int:
+        keys = [s.key for s in self.pipeline_stages]
+        return keys.index(key) if key in keys else -1
+
+    def field_with_role(self, role: str) -> "FieldDef | None":
+        return next((f for f in self.lead_fields if f.role == role), None)
 
     def objective_labels(self) -> dict[str, str]:
         return {o.key: o.label for o in self.campaign_objectives}

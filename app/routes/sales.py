@@ -183,6 +183,8 @@ def _message_view(m: SalesMessage) -> MessageView:
         saved_message_name=p.get("saved_message_name"),
         tapped_button_id=p.get("button_id") if m.direction == "in" else None,
         facts=facts,
+        sent_by=(p.get("sent_by") or {}).get("name") if m.sender == "human" else None,
+        error_code=m.error_code,
     )
 
 
@@ -337,6 +339,14 @@ async def simulate(
             )
         ).scalars().all()
         contact = await fresh.get(SalesContact, conversation.contact_id)
+        # Phase 4: what the customer told us lives in the lead now; questions
+        # for the owner are escalations.
+        from app.services.sales import leads as leads_service
+
+        lead = await leads_service.current_lead(fresh, conversation)
+        captured = {k: v.get("value") for k, v in ((lead.fields if lead else None) or {}).items()}
+        open_qs = [{"question": e.question, "reason": e.reason, "at": e.first_raised_at.isoformat()}
+                   for e in await leads_service.open_escalations(fresh, agent.id, conversation_id)]
 
     logger.info("sales_simulated", agent_id=str(agent.id), handled=report.handled,
                 replies=len(replies))
@@ -348,7 +358,7 @@ async def simulate(
         opted_out=contact.opted_out_at is not None,
         ai_used=report.ai_runs > 0,
         escalated=report.escalated,
-        captured_details=conversation.captured_details,
-        open_questions=conversation.open_questions or [],
+        captured_details=captured or None,
+        open_questions=open_qs,
         context_source=report.context_source,
     )

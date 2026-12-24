@@ -9,16 +9,16 @@
       {"key": "size", "label": "Size", "type": "text"}
     ],
     "lead_fields": [
-      {"key": "product_interest", "label": "Looking for", "type": "text",
+      {"key": "product_interest", "role": "requirements", "label": "Looking for", "type": "text",
        "description_for_ai": "The kind of product they want, e.g. the item and its style.",
        "required_to_qualify": true},
       {"key": "colour", "label": "Colour", "type": "text",
        "description_for_ai": "Colour they prefer, if they say."},
       {"key": "material", "label": "Material", "type": "text",
        "description_for_ai": "Material they prefer, if they say."},
-      {"key": "budget", "label": "Budget", "type": "money",
+      {"key": "budget", "role": "budget", "label": "Budget", "type": "money",
        "description_for_ai": "Most they want to spend.", "required_to_qualify": true},
-      {"key": "visit_date", "label": "Planned visit", "type": "date",
+      {"key": "visit_date", "role": "expected_date", "label": "Planned visit", "type": "date",
        "description_for_ai": "The day they say they will come to the store."},
       {"key": "delivery_city", "label": "Delivery city", "type": "text",
        "description_for_ai": "Where they want it delivered, if they ask for delivery."}

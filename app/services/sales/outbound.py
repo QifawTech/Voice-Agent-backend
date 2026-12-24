@@ -54,6 +54,7 @@ from sqlalchemy.orm import selectinload
 from app.logger import get_logger
 from app.models.agent import Agent
 from app.models.sales import (
+    OUT_CANCELLED,
     OUT_FAILED,
     OUT_QUEUED,
     OUT_SENDING,
@@ -81,6 +82,17 @@ STALE_SENDING = timedelta(minutes=5)
 
 def _backoff(attempt: int) -> timedelta:
     return timedelta(seconds=30 * (2 ** max(attempt - 1, 0)))
+
+
+# Automatic senders. When the owner has taken a chat over, a reply from one of
+# these that is still waiting is withdrawn, not sent. STOP and START
+# confirmations are the exception: the customer is owed that answer.
+AUTOMATIC_SENDERS = ("ai", "rule", "system")
+REQUIRED_ACKS = ("stop:", "start:")
+
+
+def is_required_ack(message) -> bool:
+    return (message.dedupe_key or "").startswith(REQUIRED_ACKS)
 
 
 def window_open(last_inbound_at: datetime | None, now: datetime) -> bool:
@@ -271,6 +283,10 @@ async def deliver_one(session_factory, message_id, *, sender: Sender, now=None) 
                 .options(selectinload(SalesConversation.contact))
                 .where(SalesConversation.id == message.conversation_id,
                        SalesConversation.agent_id == message.agent_id)
+                # A shared lock: sends to one chat do not wait for each other,
+                # but a takeover (which locks the chat) is either fully before
+                # this check or fully after it. Never half-seen.
+                .with_for_update(of=SalesConversation, read=True)
             )
         ).scalar_one()
         agent = (
@@ -281,6 +297,14 @@ async def deliver_one(session_factory, message_id, *, sender: Sender, now=None) 
         simulated = conversation.is_simulated or contact.is_simulated or contact.wa_id.startswith("sim-")
         refusal = None
         wa = None
+        if (conversation.mode == "human" and message.sender in AUTOMATIC_SENDERS
+                and not is_required_ack(message)):
+            # Taken over after this was written down, before it was sent.
+            message.status = OUT_CANCELLED
+            message.error_code, message.error = "taken_over", "The owner took this chat over before it was sent."
+            await db.commit()
+            logger.info("sales_reply_withdrawn", message_id=str(message_id))
+            return OUT_CANCELLED
         if not window_open(conversation.last_inbound_at, now):
             refusal = ("window_closed",
                        "More than 24 hours since the customer last wrote, so only an "

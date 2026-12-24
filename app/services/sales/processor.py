@@ -66,10 +66,10 @@ from app.models.sales import (
     SalesMessage,
     SalesSettings,
 )
-from app.services.sales import campaigns, catalog, memory
+from app.services.sales import campaigns, catalog, leads, memory, notify
 from app.services.sales.ai import get_llm, run_turn
 from app.services.sales.config import SalesConfig, read_config, render
-from app.services.sales.decision import ChatState, Incoming, TappedButton, decide
+from app.services.sales.decision import ChatState, Incoming, TappedButton, decide, is_stop
 from app.services.sales.outbound import deliver_conversation, queue_message, queue_text
 from app.services.sales.saved_messages import (
     build_wire,
@@ -99,6 +99,7 @@ class ProcessReport:
     ai_replied: bool = False
     escalated: bool = False
     discarded_stale: int = 0
+    notified: list = field(default_factory=list)
     context_source: str | None = None
     delivered: list[str] = field(default_factory=list)
     _seq: int = 0
@@ -109,12 +110,32 @@ class ProcessReport:
         return now + timedelta(microseconds=self._seq)
 
 
-def _needs_human(db, conversation, reason: str, now: datetime) -> None:
-    """Hand the chat to a person, and keep a dated record of it (for analytics)."""
+async def _needs_human(db, conversation, reason: str, now: datetime, *, cfg: SalesConfig | None = None,
+                       question: str | None = None, code: str = "other", message_id=None):
+    """
+    Hand a question to a person.
+
+    Three records: the chat is flagged (the inbox's "waiting for you"), a
+    dated attention event (for campaign analytics), and an escalation the
+    owner can resolve. The same open question asked again is the same
+    escalation, so the owner is told once. The assistant keeps answering
+    the customer's other questions, unless the owner chose to pause it.
+    """
     conversation.needs_attention = True
     conversation.attention_reason = reason
     db.add(SalesAttentionEvent(agent_id=conversation.agent_id, conversation_id=conversation.id,
                                campaign_id=conversation.campaign_id, reason=reason[:1000], at=now))
+    esc, is_new = await leads.escalate(db, conversation, question=question or reason, reason_code=code,
+                                       reason=reason, now=now, message_id=message_id)
+    if is_new and cfg is not None and cfg.pause_ai_on_escalation and conversation.mode == "ai":
+        conversation.mode = "human"
+        conversation.taken_over_at = now
+        conversation.taken_over_by = None
+        lead = await leads.current_lead(db, conversation)
+        if lead is not None:
+            leads.activity(db, lead, "taken_over", leads.SYSTEM, now,
+                           {"why": "Paused for this question, as set in Settings.", "escalation_id": str(esc.id)})
+    return esc, is_new
 
 
 def _campaign_cfg(cfg: SalesConfig, ctx) -> SalesConfig:
@@ -151,7 +172,8 @@ async def _queue_fixed(db, action, *, cfg: SalesConfig, conversation, contact, r
         if row is None:
             if action.text:  # a welcome whose saved message was deleted: the welcome text
                 return 1 if await queue_text(db, body=action.text, **common) else 0
-            _needs_human(db, conversation, "A button points at a saved message that was deleted.", now)
+            await _needs_human(db, conversation, "A button points at a saved message that was deleted.", now,
+                               cfg=cfg, code="setup_problem")
             return 0
         media = await media_of(db, conversation.agent_id, row.media_id) if row.media_id else None
         wire, kind, record = build_wire(row, media, business_name=cfg.business.name,
@@ -159,7 +181,8 @@ async def _queue_fixed(db, action, *, cfg: SalesConfig, conversation, contact, r
     elif action.type == "send_media":
         media = await media_of(db, conversation.agent_id, action.media_id)
         if media is None:
-            _needs_human(db, conversation, "A button points at a photo or PDF that was deleted.", now)
+            await _needs_human(db, conversation, "A button points at a photo or PDF that was deleted.", now,
+                               cfg=cfg, code="setup_problem")
             return 0
         caption = render(action.text, business_name=cfg.business.name,
                          customer_name=contact.profile_name) if action.text else None
@@ -201,7 +224,7 @@ def _active(agent) -> bool:
 
 
 async def process_conversation(session_factory, conversation_id, *, sender, redis=None, llm=None,
-                               now=None) -> ProcessReport:
+                               now=None, notifier=None) -> ProcessReport:
     report = ProcessReport()
     for _ in range(MAX_PASSES):
         again = await _one_pass(session_factory, conversation_id, sender=sender, redis=redis, llm=llm,
@@ -211,6 +234,11 @@ async def process_conversation(session_factory, conversation_id, *, sender, redi
     report.delivered = await deliver_conversation(
         session_factory, conversation_id, sender=sender, now=now or datetime.now(timezone.utc)
     )
+    if notifier is not None:
+        # After everything is committed: tell the owner about NEW open
+        # questions, each at most once. Test chats never notify anyone.
+        report.notified = await notify.pending(session_factory, conversation_id, notifier,
+                                               now=now or datetime.now(timezone.utc))
     if report.handled or report.ai_runs:
         logger.info("sales_conversation_processed", conversation_id=str(conversation_id),
                     handled=report.handled, queued=report.queued, flagged=report.flagged,
@@ -283,6 +311,7 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                 # campaign welcome or promotion goes to her: only what the
                 # assistant would send anyone who writes in.
                 ctx = None
+            await _lead_step(db, message, conversation, contact, agent, cfg, state, now)
             msg_cfg = _campaign_cfg(cfg, ctx)
             msg_state = replace(state, campaign_entry=entry and ctx is not None, prefilled=prefilled)
             tapped = None
@@ -311,7 +340,9 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                     state = replace(state, opted_out=False)
                     msg_state = replace(msg_state, opted_out=False)
                 elif action.type == "flag":
-                    _needs_human(db, conversation, action.reason, now)
+                    await _needs_human(db, conversation, action.reason, now, cfg=cfg,
+                                       question=message.body or f"[{message.kind}]", code=action.code,
+                                       message_id=message.id)
                     report.flagged += 1
                 else:
                     report.queued += await _queue_fixed(db, action, cfg=msg_cfg, conversation=conversation,
@@ -333,6 +364,32 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                             handled_before=state.handled_before + 1)
         conversation.updated_at = now
         await db.commit()
+
+
+async def _lead_step(db, message, conversation, contact, agent, cfg: SalesConfig, state: ChatState,
+                     now: datetime) -> None:
+    """
+    The lead this customer message belongs to, under the chat lock.
+
+    A customer who writes opens a lead (or joins their open one). Not for a
+    reaction, nor for STOP itself, nor for an opted-out customer writing in:
+    that is support, and the owner can still open a lead by hand. A chat from
+    before phase 4 is first given its lead from its old captured details.
+    """
+    if message.kind == "reaction":
+        return
+    received = message.received_at or now
+    if conversation.lead_id is None and (conversation.captured_details or conversation.open_questions):
+        await leads.backfill_conversation(db, conversation, cfg, now)
+    opening = (_active(agent) and not state.opted_out
+               and not (message.kind == "text" and is_stop(message.body, cfg.extra_stop_words)))
+    lead = (await leads.ensure_lead(db, conversation, contact, cfg, received, message_id=message.id)
+            if opening else await leads.current_lead(db, conversation))
+    if lead is None:
+        return
+    leads.note_interaction(lead, received)
+    if conversation.campaign_id is not None:
+        leads.note_campaign(db, lead, conversation.campaign_id, now, message_id=message.id)
 
 
 async def _campaign_step(db, message, payload, conversation, contact, state: ChatState, known, labels,
@@ -474,7 +531,8 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
                                           objective_labels=cfg.objective_labels())
         if not over_cap and not suppressed:
             context, report.context_source = await memory.load_context(db, redis, agent_id, conversation_id)
-            tools = SalesTools(db, agent_id=agent_id, cfg=cfg, now=now, campaign=ctx)
+            tools = SalesTools(db, agent_id=agent_id, cfg=cfg, now=now, campaign=ctx,
+                               customer_texts=customer_texts)
             report.ai_runs += 1
             result = await run_turn(llm=llm or get_llm(), tools=tools, cfg=cfg, context=context,
                                     customer_name=contact.profile_name, customer_texts=customer_texts,
@@ -532,12 +590,24 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
         common = dict(agent_id=agent.id, conversation_id=conversation_id, reply_to_id=anchor_id)
         question = " / ".join(t for t in customer_texts if t)[:500] or "(a button tap)"
 
-        def ask_owner(reason: str):
-            _needs_human(db, conversation, reason, now)
-            conversation.open_questions = [*(conversation.open_questions or []),
-                                           {"question": question, "reason": reason, "at": now.isoformat()}][-20:]
+        async def ask_owner(reason: str, code: str, asked: str | None = None):
+            await _needs_human(db, conversation, reason, now, cfg=cfg, question=asked or question, code=code,
+                               message_id=anchor_id)
             report.flagged += 1
             report.escalated = True
+
+        lead = await leads.current_lead(db, conversation)
+
+        def keep_what_she_said(effects):
+            # What the customer told us is true whether or not this reply is
+            # sent: it goes into the lead, checked against the field types.
+            if lead is None:
+                return
+            if effects.captured:
+                leads.apply_details(db, lead, cfg, effects.captured, source=effects.captured_source,
+                                    actor=leads.AI, now=now, message_id=anchor_id)
+            if effects.focused:
+                leads.note_interest(db, lead, list(effects.focused), effects.focused, now, message_id=anchor_id)
 
         # The campaign and prices as they are NOW, not when the AI started:
         # a campaign that ended while it was thinking must not have its
@@ -555,7 +625,8 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
                                              customer_name=contact.profile_name),
                              sender="system", dedupe_key=f"ai:{anchor_id}", now=report.tick(now), **common)
             report.queued += 1
-            ask_owner(f"Reached the limit of {cfg.max_ai_replies_per_day} AI replies in 24 hours.")
+            await ask_owner(f"Reached the limit of {cfg.max_ai_replies_per_day} AI replies in 24 hours.",
+                            "ai_unavailable")
         elif result.text and not changed:
             effects = result.effects
             facts = {"offerings": list(effects.offerings.values()),
@@ -574,18 +645,17 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
                                        dedupe_key=f"ai-media:{anchor_id}:{n}", record=record,
                                        now=report.tick(now), **common):
                     report.queued += 1
-            if effects.captured:
-                # Temporary capture, checked against the business's lead fields.
-                conversation.captured_details = {**(conversation.captured_details or {}), **effects.captured}
+            keep_what_she_said(effects)
             if effects.escalation:
-                question = effects.escalation["question"]
-                ask_owner(effects.escalation.get("reason") or "The assistant did not have the answer.")
+                wants_person = "person" in (effects.escalation.get("reason") or "").casefold()
+                await ask_owner(effects.escalation.get("reason") or "The assistant did not have the answer.",
+                                "asked_for_person" if wants_person else "no_answer",
+                                effects.escalation["question"])
         else:
             # The reply is not sent, but what the customer told us is still
             # true, and checked: keep it.
-            if result.effects.captured:
-                conversation.captured_details = {**(conversation.captured_details or {}),
-                                                 **result.effects.captured}
+            keep_what_she_said(result.effects)
+            code = "prices_changed" if changed else ("ai_unavailable" if result.error else "unverified_reply")
             if changed:
                 reason = "Prices changed while the assistant was answering: " + ", ".join(changed)
             elif result.error:
@@ -598,7 +668,7 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
                                              business_name=cfg.business.name, customer_name=contact.profile_name),
                              sender="system", dedupe_key=f"ai:{anchor_id}", now=report.tick(now), **common)
             report.queued += 1
-            ask_owner(reason)
+            await ask_owner(reason, code)
         done()
         conversation.updated_at = now
         await db.commit()

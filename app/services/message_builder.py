@@ -32,7 +32,20 @@ from dataclasses import dataclass
 from app.models.occurrence import Occurrence
 from app.models.person import Person
 from app.models.reminder import Reminder
+from app.services import intent_wording
 from app.services.answer_tokens import answer_url
+from app.services.call_style import CallStyle, read_call_style, render_opening
+
+
+def call_style_of(reminder: Reminder) -> CallStyle:
+    """
+    The owner's call style, from the agent that owns this reminder.
+
+    The engine loads the agent with the reminder; getattr keeps a test fixture
+    without one working, in the default style.
+    """
+    agent = getattr(reminder, "agent", None)
+    return read_call_style(getattr(agent, "voice_config", None) if agent else None)
 
 
 @dataclass(frozen=True)
@@ -109,19 +122,32 @@ def build(
 
     if channel == "call":
         spoken = build_spoken(
-            reminder=reminder, person=person, occurrence=occurrence
+            reminder=reminder,
+            person=person,
+            occurrence=occurrence,
+            call_style=call_style_of(reminder),
         )
         # Subject and body here are what the delivery log and the dashboard
         # show for this attempt. The agent gets the full SpokenScript; this is
         # the human-readable record of what was said.
         return Message(subject=f"Call: {reminder.title}", body=spoken.opening)
 
+    if getattr(reminder, "intent", None):
+        return _build_by_intent(
+            reminder=reminder, person=person, occurrence=occurrence, channel=channel
+        )
+
     title = reminder.title
     when = occurrence.local_due_at.strftime("%H:%M")
 
     phrase = expiry_phrase(occurrence.offset_days)
     if phrase:
-        lead = f"Your {title} {phrase}."
+        # Name the real expiry date, not just "in about 9 months": the person
+        # needs the deadline itself to plan the renewal.
+        if reminder.due_date is not None and occurrence.offset_days:
+            lead = f"Your {title} {phrase}, on {reminder.due_date:%d %b %Y}."
+        else:
+            lead = f"Your {title} {phrase}."
     else:
         lead = _CATEGORY_LEAD.get(
             reminder.category, _CATEGORY_LEAD["personal"]
@@ -152,6 +178,79 @@ def build(
     subject = f"{title} — {phrase}" if phrase else f"Reminder: {title}"
 
     return Message(subject=subject, body="\n".join(lines))
+
+
+def _build_by_intent(
+    *,
+    reminder: Reminder,
+    person: Person,
+    occurrence: Occurrence,
+    channel: str,
+) -> Message:
+    """
+    The written message for a reminder that has an intent (pay, renew,
+    attend...). Same layout as the legacy one; the sentences come from
+    intent_wording, which knows the stage (advance, due, overdue).
+    """
+    # Written in Tamil for a Tamil speaker; every other language keeps the
+    # English email it had before, until its wording is written and checked.
+    language = "tamil" if spoken_language(person.language) == "tamil" else "english"
+    words = _EMAIL_WORDS[language]
+    lines = [
+        words["hello"].format(name=person.name),
+        "",
+        intent_wording.lead_sentence(reminder, occurrence, language),
+    ]
+    details = intent_wording.detail_lines(reminder, language)
+    if details:
+        lines += [""] + details
+    if reminder.notes:
+        lines += ["", reminder.notes]
+
+    if channel == "email":
+        if intent_wording_needs_answer(reminder):
+            lines += [
+                "",
+                words["done"],
+                answer_url(occurrence.id, "done"),
+                "",
+                words["snooze"],
+                answer_url(occurrence.id, "snooze"),
+            ]
+        else:
+            lines += ["", words["no_reply"]]
+
+    lines += ["", "---", words["footer"].format(at=f"{occurrence.local_due_at:%H:%M}")]
+    return Message(
+        subject=intent_wording.subject(reminder, occurrence, language),
+        body="\n".join(lines),
+    )
+
+
+_EMAIL_WORDS = {
+    "english": {
+        "hello": "Hello {name},",
+        "done": "When you have done it, use this link and the reminder will close:",
+        "snooze": "Not now? This link puts it off for an hour:",
+        "no_reply": "No reply is needed.",
+        "footer": "Scheduled for {at}. You are receiving this because this reminder "
+        "was set up for you.",
+    },
+    "tamil": {
+        "hello": "வணக்கம் {name},",
+        "done": "முடிந்ததும் இந்த இணைப்பைத் தட்டவும். நினைவூட்டல் மூடப்படும்:",
+        "snooze": "இப்போது முடியவில்லையா? இந்த இணைப்பு ஒரு மணி நேரம் தள்ளி வைக்கும்:",
+        "no_reply": "பதில் அனுப்பத் தேவையில்லை.",
+        "footer": "நேரம்: {at}. இந்த நினைவூட்டல் உங்களுக்காக அமைக்கப்பட்டதால் "
+        "இதைப் பெறுகிறீர்கள்.",
+    },
+}
+
+
+def intent_wording_needs_answer(reminder: Reminder) -> bool:
+    from app.services.reminder_intents import needs_answer
+
+    return needs_answer(reminder)
 
 
 def build_missed_notice(
@@ -269,14 +368,37 @@ _SPOKEN_WHO: dict[str, str] = {
 }
 
 
+# The two-letter code for each language we speak, so a person stored as "ta"
+# is rung in Tamil rather than quietly in English.
+#
+# The problem this prevents: `Person.language` is documented in the model as
+# "en" | "ta" | "te" | "kn" | "ml", and the API's own default is "en", but the
+# table above is keyed by full name. A person created through the API with
+# "ta" therefore matched nothing, fell through to English, and Amma was rung
+# in a language she does not speak — with no error logged anywhere, because
+# falling back is the designed behaviour for a language we genuinely cannot
+# speak. Accepting both spellings is what makes that silence safe.
+_ISO_TO_SPOKEN = {
+    "en": "english",
+    "ta": "tamil",
+    "te": "telugu",
+    "kn": "kannada",
+    "ml": "malayalam",
+}
+
+
 def spoken_language(language: str | None) -> str:
     """
     The language to speak in, as the voice pipeline names them.
+
+    Accepts either spelling — "tamil" or "ta" — because the model, the API
+    schema and the dashboard have not always agreed on which to store.
 
     Unknown or missing falls back to English. A reminder delivered in the wrong
     language is a poor reminder; a reminder not delivered is a missed tablet.
     """
     lang = (language or "").strip().lower()
+    lang = _ISO_TO_SPOKEN.get(lang, lang)
     return lang if lang in _SPOKEN_LEAD else "english"
 
 
@@ -299,7 +421,11 @@ class SpokenScript:
 
 
 def build_spoken(
-    *, reminder: Reminder, person: Person, occurrence: Occurrence
+    *,
+    reminder: Reminder,
+    person: Person,
+    occurrence: Occurrence,
+    call_style: CallStyle | None = None,
 ) -> SpokenScript:
     """
     Compose the reminder for the ear.
@@ -310,9 +436,20 @@ def build_spoken(
       no links       there is nothing to click on a phone call
       no headers     "---" and "Scheduled for 21:00" are not sentences
       short numbers  "expires in about 9 months", never "in 270 days"
+
+    `call_style` carries the owner's own opening sentence, if they wrote one
+    for this person's language (app/services/call_style.py). It replaces the
+    built-in sentence for every reminder on the agent except a payment chase,
+    whose opening has to say who is owed and how much.
     """
     language = spoken_language(person.language)
-    shape = _SPOKEN_SHAPE.get(reminder.category, "generic")
+    by_intent = bool(getattr(reminder, "intent", None)) and getattr(
+        reminder, "invoice", None
+    ) is None
+    if by_intent:
+        shape = intent_wording.spoken_shape(reminder.effective_intent, occurrence.stage)
+    else:
+        shape = _SPOKEN_SHAPE.get(reminder.category, "generic")
 
     # A Vasool chase opens by saying who is calling and then what is owed.
     # Everything after the opening — the tools, the silence detection, the
@@ -329,9 +466,22 @@ def build_spoken(
     # An expiry speaks as a warning, not as a due date: a passport that expires
     # in nine months is not something to do tonight, and saying "it is time to"
     # about it would be wrong.
-    phrase = expiry_phrase(occurrence.offset_days)
+    phrase = None if by_intent else expiry_phrase(occurrence.offset_days)
+    own_opening = (call_style.openings.get(language) if call_style else None) or ""
     if chase_opening is not None:
         opening = chase_opening
+    elif own_opening:
+        # The owner's sentence. An expiry's detail ("in about 9 months") is
+        # still in THE FACTS below, so the agent can give it when asked.
+        opening = render_opening(own_opening, name=person.name, reminder=reminder.title)
+    elif by_intent and language == "english":
+        # "Amma. Your gas bill payment is due today." The sentence keeps its
+        # capital: lowering it would also lower a name such as "Priya's".
+        opening = f"{person.name}. " + intent_wording.lead_sentence(reminder, occurrence)
+    elif by_intent and language == "tamil":
+        # Spoken Tamil, by intent and stage: "அம்மா, கார் காப்பீடு இன்னும்
+        # 3 நாள்ல புதுப்பிக்கணும்." The full date is in the facts below.
+        opening = intent_wording.spoken_lead(reminder, occurrence, person.name, language)
     elif phrase:
         opening = _expiry_opening(language, person.name, reminder.title, phrase)
     else:
@@ -346,6 +496,14 @@ def build_spoken(
     ]
     if phrase:
         fact_lines.append(f"It {phrase}.")
+    if by_intent:
+        # The full sentence and details, so the agent can answer in the
+        # person's language even when the opening was the generic one.
+        fact_lines.append(
+            "What this reminder says: "
+            + intent_wording.lead_sentence(reminder, occurrence)
+        )
+        fact_lines.extend(intent_wording.detail_lines(reminder))
     if reminder.notes:
         fact_lines.append(f"Extra note from whoever set it up: {reminder.notes}")
 

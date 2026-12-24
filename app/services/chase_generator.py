@@ -256,6 +256,9 @@ async def start_chase(
         person_id=person.id,
         title=invoice.description or f"invoice {invoice.number}",
         category="business",
+        # Vasool's own intent. Read by the template resolver and the agenda;
+        # the wording still comes from the invoice, exactly as before.
+        intent="collect",
         schedule_kind="expiry",
         due_date=invoice.due_on,
         # The engine reads this when an occurrence does not override it.

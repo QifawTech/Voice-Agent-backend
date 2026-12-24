@@ -198,6 +198,21 @@ class Settings(BaseSettings):
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_ACCESS_TOKEN: str = ""
 
+    # The WhatsApp Business Account the number belongs to. Templates are
+    # approved per account, not per number, so this is what the approval sync
+    # reads (services/whatsapp_approvals.py). Empty is allowed: WhatsApp still
+    # sends, using only the templates known before syncing existed.
+    WHATSAPP_BUSINESS_ACCOUNT_ID: str = ""
+
+    # How often the scheduler re-reads template approvals from Meta, in
+    # minutes. 0 turns the periodic sync off (the dashboard button and the
+    # template webhook still work). Read-only at Meta.
+    WHATSAPP_TEMPLATE_SYNC_MINUTES: int = 360
+
+    # After this many hours without a successful sync, the approvals are
+    # called stale: still used, but the dashboard and the preview say so.
+    WHATSAPP_TEMPLATE_STALE_HOURS: int = 48
+
     # Graph API version in the send URL. Pinned rather than "latest", because
     # Meta retires versions on a schedule and an unpinned client starts failing
     # on a date nobody chose.

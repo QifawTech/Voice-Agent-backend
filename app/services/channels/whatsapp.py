@@ -42,14 +42,21 @@ it can fill is skipped with a reason, and goes by email instead.
 
 import httpx
 
-from app.config import get_settings
 from app.logger import get_logger
 from app.models.occurrence import Occurrence
 from app.models.person import Person
 from app.models.reminder import Reminder
 from app.services.channels.base import SendResult
+from app.services.channel_settings import WhatsAppSettings, agent_of, resolve
 from app.services.message_builder import Message
-from app.services.whatsapp_templates import TEMPLATES, build_template
+from app.services.whatsapp_approvals import (
+    TEMPLATE_UNAVAILABLE_CODES,
+    ApprovalBook,
+    load_book,
+    mark_unavailable,
+)
+from app.services.whatsapp_preferences import allow_marketing
+from app.services.whatsapp_resolver import resolve_template
 
 logger = get_logger(__name__)
 
@@ -70,6 +77,8 @@ _META_REASONS = {
     132001: "That template does not exist, or is not approved in this language.",
     132005: "The filled-in template was too long for WhatsApp.",
     132007: "The template was rejected by WhatsApp's content rules.",
+    132015: "Meta has paused this template, so it cannot be sent right now.",
+    132016: "Meta has disabled this template.",
     133010: "This sending number is not registered with WhatsApp.",
     131031: "This WhatsApp account is locked.",
     368: "This sending number is temporarily blocked for policy violations.",
@@ -87,7 +96,7 @@ def normalise_number(raw: str | None) -> str | None:
     A WhatsApp recipient, as Meta wants it: digits only, with country code.
 
     People are typed in by hand — "+91 98410 00000", "098410 00000",
-    "9786004716" — and Meta accepts none of those spellings but the last with a
+    "9876543210" — and Meta accepts none of those spellings but the last with a
     country code in front. A bare ten-digit number is treated as Indian,
     because every default in this platform already is: Asia/Kolkata timezone,
     rupees in the cost column, and the languages it speaks. A number that is
@@ -114,20 +123,54 @@ class WhatsAppChannel:
     name = "whatsapp"
     provider = "meta-cloud"
 
-    def __init__(self, client_factory=None) -> None:
+    def __init__(self, client_factory=None, book_loader=None) -> None:
         # Injected so the tests can send a thousand messages with no Meta
         # account and no network, the same way the voice channel takes an API
         # factory and the engine takes its channel map.
         self._client_factory = client_factory
+        # Where Meta's approvals come from. Tests pass a fixed book; real use
+        # reads the synced rows for the agent's WhatsApp account.
+        self._book_loader = book_loader
+
+    async def approvals_for(self, wa: WhatsAppSettings) -> ApprovalBook:
+        """
+        What Meta has approved for this sender's account.
+
+        If the rows cannot be read, the pre-sync book is used rather than
+        refusing to send: it holds only templates known to be approved, so the
+        worst case is the behaviour from before syncing existed.
+        """
+        if self._book_loader is not None:
+            return await self._book_loader(wa)
+        if not wa.business_account_id:
+            return ApprovalBook.assumed()
+        try:
+            from app.database import async_session_factory
+
+            async with async_session_factory() as db:
+                return await load_book(db, wa.business_account_id)
+        except Exception as exc:  # noqa: BLE001 — must never reach the tick loop
+            logger.error("whatsapp_approvals_unreadable", error=str(exc))
+            return ApprovalBook.assumed(wa.business_account_id)
 
     def is_configured(self) -> bool:
-        return get_settings().whatsapp_configured
+        """Whether the platform number exists. Kept for callers with no reminder."""
+        return resolve("whatsapp").ready
 
-    def _client(self) -> httpx.AsyncClient:
-        settings = get_settings()
+    def readiness_for(self, reminder: Reminder | None) -> tuple[bool, str | None]:
+        """
+        Whether this reminder's agent can send WhatsApp, and if not, why.
+
+        The agent's own number when the owner saved one in Agent config,
+        otherwise the platform's shared number.
+        """
+        resolved = resolve("whatsapp", agent_of(reminder))
+        return resolved.ready, resolved.reason
+
+    def _client(self, timeout: int) -> httpx.AsyncClient:
         if self._client_factory is not None:
             return self._client_factory()
-        return httpx.AsyncClient(timeout=settings.WHATSAPP_TIMEOUT_SECONDS)
+        return httpx.AsyncClient(timeout=timeout)
 
     async def send(
         self,
@@ -146,14 +189,12 @@ class WhatsAppChannel:
         a different call would be the thing that makes Nudge and Vasool two
         products instead of one.
         """
-        settings = get_settings()
-
-        if not settings.whatsapp_configured:
+        resolved = resolve("whatsapp", agent_of(reminder))
+        if not resolved.ready:
             return SendResult.skipped(
-                self.provider,
-                "WhatsApp is not configured yet: it needs Meta business "
-                "verification and approved templates (phase 4).",
+                self.provider, resolved.reason or "WhatsApp is not set up."
             )
+        wa: WhatsAppSettings = resolved.settings
 
         to = normalise_number(person.address_for("whatsapp"))
         if not to:
@@ -162,16 +203,32 @@ class WhatsAppChannel:
                 f"{person.name} has no phone or WhatsApp number on file.",
             )
 
-        template = build_template(
-            person=person, reminder=reminder, occurrence=occurrence
+        # The same resolver the preview uses, so what the owner saw on the
+        # dashboard is what goes out.
+        book = await self.approvals_for(wa)
+        resolution = resolve_template(
+            person=person,
+            reminder=reminder,
+            occurrence=occurrence,
+            book=book,
+            allow_marketing=allow_marketing(agent_of(reminder)),
         )
-        spec = TEMPLATES[template.name]
-        if not spec.sendable_today:
-            # Belt and braces: build_template only ever picks a sendable one.
-            return SendResult.skipped(
-                self.provider,
-                f"The {template.name} template needs an amount, which a "
-                "reminder does not have.",
+        if resolution.message is None:
+            logger.info(
+                "whatsapp_no_template",
+                occurrence_id=str(occurrence.id),
+                intent=resolution.intent,
+                stage=resolution.stage,
+                reason=resolution.reason,
+            )
+            return SendResult.skipped(self.provider, resolution.reason)
+        template = resolution.message
+        if resolution.warnings:
+            logger.info(
+                "whatsapp_template_warnings",
+                occurrence_id=str(occurrence.id),
+                template=template.name,
+                warnings=resolution.warnings,
             )
 
         payload = {
@@ -187,16 +244,16 @@ class WhatsAppChannel:
         }
 
         url = (
-            f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}"
-            f"/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
+            f"https://graph.facebook.com/{wa.api_version}"
+            f"/{wa.phone_number_id}/messages"
         )
         headers = {
-            "Authorization": f"Bearer {settings.WHATSAPP_ACCESS_TOKEN}",
+            "Authorization": f"Bearer {wa.access_token}",
             "Content-Type": "application/json",
         }
 
         try:
-            async with self._client() as client:
+            async with self._client(wa.timeout) as client:
                 response = await client.post(url, json=payload, headers=headers)
         except httpx.TimeoutException:
             logger.warning(
@@ -219,9 +276,40 @@ class WhatsAppChannel:
                 self.provider, f"Could not reach WhatsApp: {exc}", recipient=to
             )
 
-        return self._read_response(
-            response, to=to, occurrence=occurrence, template_name=template.name
+        result = self._read_response(
+            response,
+            to=to,
+            occurrence=occurrence,
+            template_name=template.name,
+            cost=wa.cost_per_message,
         )
+        if result.status == "failed":
+            await self._forget_if_unavailable(wa, template, response, result.error)
+        return result
+
+    async def _forget_if_unavailable(self, wa, template, response, why) -> None:
+        """
+        Meta said the template itself is unusable (paused, disabled, gone).
+
+        Written into the approvals at once, so the next reminder skips it
+        rather than failing the same way until the next sync. Never raises.
+        """
+        try:
+            code = (response.json().get("error") or {}).get("code")
+        except Exception:  # noqa: BLE001
+            return
+        if code not in TEMPLATE_UNAVAILABLE_CODES or not wa.business_account_id:
+            return
+        try:
+            from app.database import async_session_factory
+
+            async with async_session_factory() as db:
+                await mark_unavailable(
+                    db, wa.business_account_id, template.name, template.language,
+                    f"Meta refused it at send time (code {code}): {why}",
+                )
+        except Exception as exc:  # noqa: BLE001 — must never reach the tick loop
+            logger.error("whatsapp_mark_unavailable_failed", error=str(exc))
 
     def _components(self, template) -> list[dict]:
         """
@@ -254,10 +342,15 @@ class WhatsAppChannel:
         return components
 
     def _read_response(
-        self, response, *, to: str, occurrence: Occurrence, template_name: str
+        self,
+        response,
+        *,
+        to: str,
+        occurrence: Occurrence,
+        template_name: str,
+        cost: float = 0.0,
     ) -> SendResult:
         """Turn Meta's answer into one delivery row."""
-        settings = get_settings()
 
         try:
             body = response.json()
@@ -278,7 +371,7 @@ class WhatsAppChannel:
                 provider=self.provider,
                 recipient=to,
                 provider_message_id=message_id,
-                cost=settings.WHATSAPP_COST_PER_MESSAGE or None,
+                cost=cost or None,
             )
 
         error = body.get("error") or {}

@@ -34,7 +34,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import joinedload
@@ -44,12 +44,13 @@ from app.database import async_session_factory
 from app.logger import get_logger
 from app.models.agent import Agent
 from app.models.delivery import Delivery
+from app.models.invoice import Invoice
 from app.models.occurrence import TERMINAL_STATUSES, Occurrence
 from app.models.person import Person
 from app.models.reminder import Reminder
-from app.services import message_builder, occurrence_generator
+from app.services import message_builder, occurrence_generator, reminder_intents
 from app.services.channels import build_channels
-from app.services.channels.base import Channel
+from app.services.channels.base import Channel, readiness
 from app.services.timekeeping import (
     is_within_quiet_hours,
     next_quiet_hours_end,
@@ -341,10 +342,17 @@ class ReminderEngine:
             grace = timedelta(minutes=reminder.grace_minutes)
             if lateness > grace:
                 occurrence.status = "missed"
+                # Worded about the moment it was checked, because this
+                # sentence is stored and read days later. "Due 23 hours ago"
+                # was true when written and wrong forever after — two rows
+                # side by side said 23 and 44 hours for days in the wrong
+                # order. The likely cause goes last, because a gap this size
+                # almost always means the scheduler was not running.
                 occurrence.outcome_reason = (
-                    f"Too late to be useful: due "
-                    f"{_minutes(lateness)} ago, and this reminder's grace "
-                    f"window is {reminder.grace_minutes} minutes."
+                    f"Too late to be useful: it was only checked "
+                    f"{_minutes(lateness)} after it was due, and this reminder "
+                    f"is only sent up to {reminder.grace_minutes} minutes late. "
+                    f"This usually means the reminder clock was not running."
                 )
                 occurrence.updated_at = now
                 await session.commit()
@@ -606,14 +614,17 @@ class ReminderEngine:
                 )
                 continue
 
-            if not channel.is_configured():
-                result = await channel.send()
+            # Asked per reminder, because the answer depends on the agent: a
+            # clinic that saved its own WhatsApp number in Agent config can
+            # send even when the platform has no number of its own.
+            ready, reason = readiness(channel, reminder)
+            if not ready:
                 await self._log_skip(
                     session,
                     occurrence=occurrence,
                     channel_name=channel_name,
                     provider=channel.provider,
-                    reason=result.error or "Channel not configured.",
+                    reason=reason or "Channel not configured.",
                     index=index,
                     now=now,
                 )
@@ -672,9 +683,20 @@ class ReminderEngine:
                 occurrence.sent_at = now
                 occurrence.claimed_at = None
                 occurrence.outcome_reason = None
-                occurrence.next_attempt_at = now + WAIT_AFTER_SEND.get(
-                    channel_name, DEFAULT_WAIT
-                )
+                if reminder_intents.needs_answer(reminder):
+                    occurrence.next_attempt_at = now + WAIT_AFTER_SEND.get(
+                        channel_name, DEFAULT_WAIT
+                    )
+                else:
+                    # A birthday, an auto-debit notice, a departure: delivering
+                    # it is the whole job. No reply is expected, so silence is
+                    # not a reason to ring someone, and nothing is assumed to
+                    # have been paid, delivered or done.
+                    occurrence.next_attempt_at = None
+                    occurrence.outcome_reason = (
+                        "Delivered. This reminder is information only, so no "
+                        "reply is expected and none is assumed."
+                    )
                 occurrence.updated_at = now
                 await session.commit()
                 logger.info(
@@ -683,7 +705,11 @@ class ReminderEngine:
                     channel=channel_name,
                     rung=index,
                     attempts_made=occurrence.attempts_made,
-                    next_attempt_at=occurrence.next_attempt_at.isoformat(),
+                    next_attempt_at=(
+                        occurrence.next_attempt_at.isoformat()
+                        if occurrence.next_attempt_at
+                        else None
+                    ),
                 )
                 return "sent"
 
@@ -755,7 +781,7 @@ class ReminderEngine:
             return
 
         email = self._channels.get("email")
-        if email is None or not email.is_configured():
+        if email is None or not readiness(email, reminder)[0]:
             return
         if not hasattr(email, "send_plain"):
             return
@@ -764,8 +790,10 @@ class ReminderEngine:
             notice = message_builder.build_missed_notice(
                 reminder=reminder, person=person, occurrence=occurrence
             )
+            # Sent from the same mailbox the reminder itself would use, so the
+            # owner hears about a missed reminder from their own address.
             await email.send_plain(
-                to_address=reminder.notify_email, message=notice
+                to_address=reminder.notify_email, message=notice, reminder=reminder
             )
             logger.info(
                 "missed_notice_sent",
@@ -853,6 +881,12 @@ class ReminderEngine:
                     Reminder.is_paused.is_(False),
                     Reminder.deleted_at.is_(None),
                     Agent.is_active.is_(True),
+                    # A Vasool chase plans its own steps when the invoice is
+                    # raised (chase_generator), each with its own channels and
+                    # tone. Expanding it here as well could only duplicate
+                    # them, and its negative step days made every chase log a
+                    # top-up error every night.
+                    ~exists().where(Invoice.reminder_id == Reminder.id),
                 )
             )
             reminders = result.unique().scalars().all()
@@ -910,6 +944,8 @@ class ReminderEngine:
                 "due_at": spec.due_at,
                 "local_due_at": spec.local_due_at,
                 "offset_days": spec.offset_days,
+                "stage": spec.stage,
+                "anchor_date": spec.anchor_date,
                 "status": "scheduled",
                 "attempt_no": 0,
                 "attempts_made": 0,
@@ -973,6 +1009,7 @@ class ReminderEngine:
         success.
         """
         now = self._now()
+        closed_siblings = 0
         async with self._session_factory() as session:
             async with session.begin():
                 result = await session.execute(
@@ -989,13 +1026,42 @@ class ReminderEngine:
                         claimed_at=None,
                         updated_at=now,
                     )
+                    .returning(Occurrence.reminder_id, Occurrence.anchor_date)
                 )
-        changed = (result.rowcount or 0) > 0
+                closed = result.first()
+                # Done means done for that date: the warning before it and the
+                # follow-ups after it are no longer wanted. Only that date —
+                # paying December's bill leaves January exactly as it was.
+                # Rows with no anchor (older rows, Vasool chase steps) close
+                # alone, as they always did.
+                if closed is not None and closed.anchor_date is not None:
+                    siblings = await session.execute(
+                        update(Occurrence)
+                        .where(
+                            Occurrence.reminder_id == closed.reminder_id,
+                            Occurrence.anchor_date == closed.anchor_date,
+                            Occurrence.id != occurrence_id,
+                            Occurrence.status.in_(["scheduled", "claimed", "sent"]),
+                        )
+                        .values(
+                            status="cancelled",
+                            next_attempt_at=None,
+                            claimed_at=None,
+                            outcome_reason=(
+                                f"Not needed: marked done on {now:%d %b %Y} "
+                                f"({channel})."
+                            ),
+                            updated_at=now,
+                        )
+                    )
+                    closed_siblings = siblings.rowcount or 0
+        changed = closed is not None
         logger.info(
             "occurrence_answered",
             occurrence_id=str(occurrence_id),
             channel=channel,
             changed=changed,
+            closed_same_date=closed_siblings,
         )
         return changed
 
@@ -1055,6 +1121,14 @@ class ReminderEngine:
                     # Kept, so an expiry warning still says "expires in three
                     # months" after being snoozed rather than losing the phrase.
                     offset_days=occurrence.offset_days,
+                    # The replacement is the same moment, later: same stage,
+                    # same date it is about, and (for a Vasool step) the same
+                    # channels and tone. Dropping these made a snoozed chase
+                    # step fall back to the reminder's first-step settings.
+                    stage=occurrence.stage,
+                    anchor_date=occurrence.anchor_date,
+                    channel_ladder=occurrence.channel_ladder,
+                    tone=occurrence.tone,
                     status="scheduled",
                     attempt_no=0,
                     attempts_made=0,

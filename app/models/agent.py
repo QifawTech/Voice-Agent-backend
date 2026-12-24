@@ -80,6 +80,15 @@ class Agent(Base):
     # ---- Status ----
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
+    # Set when the owner deletes the agent. The row stays so its history stays:
+    # "was Amma reminded on the 9th?" and "did Kumar pay in October?" must still
+    # have an answer after the agent that sent them is gone. A deleted agent is
+    # hidden from every list, refused by every route, and sends nothing.
+    # See services/agent_retirement.py.
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     # ---- Timestamps ----
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -103,6 +112,15 @@ class Agent(Base):
     )
     reminders = relationship(
         "Reminder",
+        back_populates="agent",
+        lazy="selectin",
+        cascade="all, delete-orphan",
+    )
+    # The agent's own WhatsApp, email and phone details. Loaded with the agent
+    # (selectin), because the engine reads them inside an async session where
+    # a lazy load would raise instead of sending.
+    channel_settings = relationship(
+        "ChannelSetting",
         back_populates="agent",
         lazy="selectin",
         cascade="all, delete-orphan",

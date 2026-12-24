@@ -85,9 +85,14 @@ class Person(Base):
     )
 
     # ---- How to speak to them ----
+    # "english" | "tamil" | "telugu" | "kannada" | "malayalam" — the names the
+    # voice pipeline itself uses, so nothing has to translate on the way to a
+    # call. Rows written before the language picker existed hold "en" instead;
+    # spoken_language() in message_builder.py reads either spelling, so those
+    # keep working and are shown correctly in the dashboard.
     language: Mapped[str] = mapped_column(
-        String(10), nullable=False, default="en"
-    )  # "en" | "ta" | "te" | "kn" | "ml"
+        String(10), nullable=False, default="english"
+    )
 
     # An IANA name ("Asia/Kolkata"), never a UTC offset: an offset cannot
     # survive a DST change, and "21:00 her time" has to mean 21:00 in July too.

@@ -28,6 +28,7 @@ is. Adding that later means rewriting occurrence generation.
 
 import uuid
 from datetime import date, datetime, time, timezone
+from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
@@ -36,17 +37,25 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     Time,
 )
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import JSON, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
 
-SCHEDULE_KINDS = ("repeating", "expiry", "balance")
+# once        one date and time: an appointment, a flight, a custom reminder
+# repeating   an RRULE: medicine every night, a bill on the 5th
+# expiry      one date with warnings before it: passport, insurance
+# balance     stored, never generated: needs a live data source we do not have
+SCHEDULE_KINDS = ("once", "repeating", "expiry", "balance")
 
+# The original six. Still valid, but category is now open text: see
+# SUGGESTED_CATEGORIES in app/services/reminder_intents.py.
 CATEGORIES = ("bill", "medicine", "renewal", "document", "business", "personal")
 
 # The default escalation ladder. Per reminder, because urgency differs:
@@ -90,6 +99,27 @@ class Reminder(Base):
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # ---- What it is for (universal reminders) ----
+    #
+    # The intent: pay, renew, attend, depart, celebrate... It decides the
+    # wording, whether to follow up after the date, and whether to wait for a
+    # reply. See app/services/reminder_intents.py. Null on reminders made
+    # before it existed; those are read through their category, unchanged.
+    intent: Mapped[str | None] = mapped_column(String(30), nullable=True)
+
+    # Optional details. Each is used only when given, and never sent empty:
+    # WhatsApp rejects a template with a blank parameter, and "Amount: " with
+    # nothing after it is worse than no amount.
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    # Why this reminder matters, in the user's words: "allow time for the
+    # renewal process". Shown to the person.
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # What to do, in the user's words, passed through unchanged. For medicine
+    # this is the prescription as written ("1 tablet after food"); the platform
+    # never rewrites, shortens or invents a dose.
+    instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     # ---- When ----
     schedule_kind: Mapped[str] = mapped_column(
         String(20), nullable=False, default="repeating"
@@ -110,6 +140,22 @@ class Reminder(Base):
     time_of_day: Mapped[time] = mapped_column(
         Time, nullable=False, default=time(9, 0)
     )
+
+    # Send this many minutes before time_of_day. For events with a clock time
+    # of their own: a 16:00 doctor's appointment is reminded at 15:00 with
+    # lead_minutes=60, and the message still says 16:00. Zero for everything
+    # else, where the time IS the moment to act.
+    lead_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    # Bounded follow-ups after the date, in days: [1, 3, 7]. Written ahead
+    # like every other moment, and all cancelled the moment the person says it
+    # is done. Empty means none. Only for intents where chasing makes sense.
+    follow_up_days: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+    # Which preset filled the form ("passport"), if any. Only used to find
+    # the preset's default reason when the user gave none; the engine never
+    # reads it otherwise, and editing the reminder does not clear it.
+    preset_id: Mapped[str | None] = mapped_column(String(60), nullable=True)
 
     # Copied from the person at creation, then owned by the reminder. The plan's
     # first trap: store the timezone here, compute in local, persist UTC. A
@@ -199,7 +245,27 @@ class Reminder(Base):
         Index("ix_reminders_person_id", "person_id"),
         Index("ix_reminders_is_paused", "is_paused"),
         Index("ix_reminders_schedule_kind", "schedule_kind"),
+        # Created in migration a7d3f1b86c42 and deliberately kept in
+        # b3736ee0b65d. Declared here so autogenerate and `alembic check`
+        # stop offering to drop it: the tick and agenda read only live rows,
+        # and this index is what keeps those queries small.
+        Index(
+            "ix_reminders_live",
+            "agent_id",
+            postgresql_where=text("deleted_at IS NULL AND is_paused IS false"),
+        ),
     )
+
+    @property
+    def effective_intent(self) -> str:
+        """
+        What this reminder is for: its own intent, or what its category has
+        always meant for reminders made before intents existed. Never loads a
+        relationship, so it is safe to read anywhere.
+        """
+        from app.services.reminder_intents import default_intent_for
+
+        return self.intent or default_intent_for(self.category)
 
     def __repr__(self) -> str:
         return (

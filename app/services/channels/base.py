@@ -89,6 +89,24 @@ class Channel(Protocol):
         ...
 
 
+def readiness(channel: "Channel", reminder: Reminder | None) -> tuple[bool, str | None]:
+    """
+    Whether a channel can send for this reminder, and if not, why.
+
+    Since Agent config, "configured" is a question about one agent, not about
+    the whole platform: a clinic may have its own WhatsApp number while the
+    platform has none. Real adapters answer through `readiness_for`. A channel
+    that only has `is_configured()` — the fakes the tests drive the engine
+    with — is asked that instead, so they keep working unchanged.
+    """
+    check = getattr(channel, "readiness_for", None)
+    if callable(check):
+        return check(reminder)
+    if channel.is_configured():
+        return True, None
+    return False, getattr(channel, "_reason", None) or "Channel not configured."
+
+
 class UnconfiguredChannel:
     """
     A channel that exists in the ladder but cannot send yet.
@@ -110,6 +128,9 @@ class UnconfiguredChannel:
 
     def is_configured(self) -> bool:
         return False
+
+    def readiness_for(self, _reminder) -> tuple[bool, str | None]:
+        return False, self._reason
 
     async def send(self, **_kwargs) -> SendResult:
         return SendResult.skipped(self.provider, self._reason)

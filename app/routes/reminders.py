@@ -5,6 +5,7 @@ The smallest surface that makes the engine usable and provable:
 
     POST   /api/v1/agents                                   create an agent
     GET    /api/v1/agents                                    list mine
+    DELETE /api/v1/agents/{id}                               delete one (keeps history)
     POST   /api/v1/agents/{id}/people                        add a recipient
     GET    /api/v1/agents/{id}/people
     POST   /api/v1/agents/{id}/reminders                     create a reminder
@@ -49,6 +50,7 @@ from app.schemas.reminder import (
     AgendaItem,
     AgendaResponse,
     AgentCreate,
+    AgentDeleted,
     AgentResponse,
     AgentUpdate,
     AnswerResponse,
@@ -65,7 +67,14 @@ from app.schemas.reminder import (
     check_schedule,
 )
 from app.services import occurrence_generator
+from app.services.occurrence_generator import normalise_follow_up_days
+from app.services.reminder_intents import DEFAULT_CURRENCY, INTENTS, SUGGESTED_CATEGORIES
+from app.services.reminder_presets import PRESETS
+from app.services import phone_lines
+from app.services.agent_retirement import retire_agent
 from app.services.answer_tokens import verify_token
+from app.services.call_style import validate_call_style
+from app.services.tap_replies import validate_tap_replies
 from app.services.reminder_engine import ReminderEngine
 from app.services.timekeeping import to_local, utcnow
 
@@ -93,7 +102,12 @@ async def _require_agent(
     else is confined to their own. Returning 404 rather than 403 for someone
     else's agent is deliberate: a 403 confirms the id exists.
     """
-    result = await db.execute(select(Agent).where(Agent.id == agent_id))
+    # A deleted agent is treated as absent everywhere, the same way a deleted
+    # reminder is. That is what stops PATCH is_active=true from quietly
+    # bringing one back, and every page from showing it.
+    result = await db.execute(
+        select(Agent).where(Agent.id == agent_id, Agent.deleted_at.is_(None))
+    )
     agent = result.scalar_one_or_none()
 
     if agent is None:
@@ -158,6 +172,30 @@ def _slugify(name: str) -> str:
 # ----------------------------------------------------------------
 
 
+def _checked_voice_config(voice_config: dict | None) -> dict | None:
+    """
+    Check the owner's call style before it is saved.
+
+    A 422 with one plain sentence ("The tamil opening must include
+    {reminder}…"), which the dashboard shows as it is. Done here rather than
+    in the schema because pydantic's own error is a list the dashboard would
+    have to pick apart.
+    """
+    if not voice_config:
+        return voice_config
+    checked = dict(voice_config)
+    try:
+        if "call_style" in checked:
+            checked["call_style"] = validate_call_style(checked["call_style"])
+        # The WhatsApp replies after a tap. Same rule: refuse a bad one with a
+        # sentence, at save time, rather than send it to Amma at 21:00.
+        if "tap_replies" in checked:
+            checked["tap_replies"] = validate_tap_replies(checked["tap_replies"])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return checked
+
+
 @router.post(
     "/agents",
     response_model=AgentResponse,
@@ -187,7 +225,7 @@ async def create_agent(
         type=payload.type,
         name=payload.name,
         slug=payload.slug or _slugify(payload.name),
-        voice_config=payload.voice_config or {},
+        voice_config=_checked_voice_config(payload.voice_config) or {},
     )
     db.add(agent)
 
@@ -222,7 +260,7 @@ async def list_agents(
     current_user: AdminUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    query = select(Agent).order_by(Agent.created_at)
+    query = select(Agent).where(Agent.deleted_at.is_(None)).order_by(Agent.created_at)
     if current_user.role != "super_admin":
         query = query.where(Agent.account_id == current_user.account_id)
     result = await db.execute(query)
@@ -252,6 +290,8 @@ async def update_agent(
     agent = await _require_agent(agent_id, current_user, db)
 
     changes = payload.model_dump(exclude_unset=True)
+    if "voice_config" in changes:
+        changes["voice_config"] = _checked_voice_config(changes["voice_config"])
     for field, value in changes.items():
         setattr(agent, field, value)
 
@@ -265,6 +305,49 @@ async def update_agent(
         is_active=agent.is_active,
     )
     return agent
+
+
+@router.delete(
+    "/agents/{agent_id}",
+    response_model=AgentDeleted,
+    summary="Delete Agent",
+    description=(
+        "Removes an agent from the dashboard and stops everything it would "
+        "still send: waiting reminders and payment chases are cancelled with a "
+        "reason. Its saved WhatsApp, email and calling details are erased. "
+        "What already happened — sent, answered, missed, paid — is kept, so "
+        "the history stays true. There is no undo."
+    ),
+)
+async def delete_agent(
+    agent_id: UUID,
+    current_user: AdminUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    agent = await _require_agent(agent_id, current_user, db)
+    name, slug = agent.name, agent.slug
+
+    result = await retire_agent(db, agent, now=utcnow())
+    await db.commit()
+    # Its own phone line, if it had one, is removed from the call server only
+    # now that the delete is committed.
+    for trunk_id in result.lines_to_remove:
+        await phone_lines.unregister(trunk_id)
+
+    logger.info(
+        "agent_deleted",
+        agent_id=str(agent_id),
+        slug=slug,
+        type=agent.type,
+        cancelled=result.cancelled,
+        settings_erased=result.settings_erased,
+        by=str(current_user.id),
+    )
+    return AgentDeleted(
+        id=agent_id,
+        name=name,
+        cancelled=result.cancelled,
+    )
 
 
 # ----------------------------------------------------------------
@@ -400,6 +483,37 @@ async def update_person(
 # ----------------------------------------------------------------
 
 
+@router.get(
+    "/reminder-catalogue",
+    summary="Reminder Catalogue",
+    description=(
+        "Everything the reminder form needs to build itself: the intents and "
+        "which fields each one uses, the suggested categories, and the "
+        "use-case presets. The interface draws from this instead of keeping "
+        "its own copy, so adding a use case is one line on the server."
+    ),
+)
+async def reminder_catalogue(
+    current_user: AdminUser = Depends(get_current_user),
+):
+    return {
+        "intents": [
+            {
+                "key": i.key,
+                "label": i.label,
+                "fields": list(i.fields),
+                "needs_answer": i.needs_answer,
+                "allows_overdue": i.allows_overdue,
+            }
+            for i in INTENTS.values()
+            if i.creatable
+        ],
+        "categories": list(SUGGESTED_CATEGORIES),
+        "schedule_kinds": ["once", "repeating", "expiry"],
+        "presets": [p.to_dict() for p in PRESETS],
+    }
+
+
 @router.post(
     "/agents/{agent_id}/reminders",
     response_model=ReminderCreated,
@@ -447,10 +561,18 @@ async def create_reminder(
         title=payload.title,
         category=payload.category,
         notes=payload.notes,
+        intent=payload.intent,
+        amount=payload.amount,
+        currency=payload.currency,
+        reason=payload.reason,
+        instructions=payload.instructions,
+        preset_id=payload.preset_id,
         schedule_kind=payload.schedule_kind,
         rrule=payload.rrule,
         due_date=payload.due_date,
         warn_before_days=payload.warn_before_days or [],
+        follow_up_days=payload.follow_up_days,
+        lead_minutes=payload.lead_minutes,
         time_of_day=payload.time_of_day,
         # The person's timezone unless told otherwise: "21:00" means 21:00
         # where the person being reminded is, not where the account holder is.
@@ -543,22 +665,40 @@ async def update_reminder(
     changes = payload.model_dump(exclude_unset=True)
     schedule_changed = payload.touches_schedule()
 
+    if "amount" in changes and changes["amount"] is not None and not (
+        changes.get("currency") or reminder.currency
+    ):
+        changes["currency"] = DEFAULT_CURRENCY
+
     # Check the schedule the reminder will HAVE, not the handful of fields
     # being sent. A reminder that is an expiry and receives only a new rrule
     # would pass every field validator and then generate nothing at all.
-    if schedule_changed:
+    # An intent change is checked too: follow-ups that fit a bill do not fit
+    # a birthday.
+    if payload.touches_rules():
         merged_kind = changes.get("schedule_kind", reminder.schedule_kind)
         merged_rrule = changes.get("rrule", reminder.rrule)
         merged_due = changes.get("due_date", reminder.due_date)
         merged_warn = changes.get("warn_before_days", reminder.warn_before_days)
+        merged_follow = changes.get("follow_up_days", reminder.follow_up_days)
+        merged_lead = changes.get("lead_minutes", reminder.lead_minutes)
+        merged_intent = changes.get("intent") or reminder.effective_intent
         try:
             normalised = check_schedule(
-                merged_kind, merged_rrule, merged_due, merged_warn
+                merged_kind,
+                merged_rrule,
+                merged_due,
+                merged_warn,
+                follow_up_days=merged_follow,
+                lead_minutes=merged_lead,
+                intent=merged_intent,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if merged_kind == "expiry":
+        if "warn_before_days" in changes or merged_kind == "expiry":
             changes["warn_before_days"] = normalised or []
+        if "follow_up_days" in changes:
+            changes["follow_up_days"] = normalise_follow_up_days(merged_follow) or None
 
     for field, value in changes.items():
         setattr(reminder, field, value)

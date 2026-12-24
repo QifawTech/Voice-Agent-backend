@@ -30,6 +30,7 @@ from app.services.channels.base import (
     Channel,
     SendResult,
     UnconfiguredChannel,
+    readiness,
 )
 from app.services.channels.email import EmailChannel
 from app.services.channels.sms import SmsChannel
@@ -69,6 +70,7 @@ __all__ = [
     "VoiceChannel",
     "WhatsAppChannel",
     "UnconfiguredChannel",
+    "readiness",
     "CHANNEL_NAMES",
     "build_channels",
 ]

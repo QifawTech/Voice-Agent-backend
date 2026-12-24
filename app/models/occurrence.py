@@ -32,10 +32,11 @@ row claimed forever. claimed_at exists so the tick can hand those back.
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import (
     JSON,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -103,6 +104,24 @@ class Occurrence(Base):
     # It is what lets four occurrences from one passport date say four
     # different things.
     offset_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # ---- Which moment this is (universal reminders) ----
+    #
+    # stage: 'advance' (before the date), 'due' (on it) or 'overdue' (a bounded
+    # follow-up after it). Stored, not worked out from offset_days, because
+    # Nudge counts offset_days *before* the date and Vasool counts them
+    # *after*; one number cannot mean both.
+    #
+    # anchor_date: the date this moment is about. For "electricity bill, 5th of
+    # every month, remind 2 days before", the 3 Dec warning and the 5 Dec
+    # reminder both have anchor 5 Dec. Saying "paid" closes every moment with
+    # that anchor and leaves 5 Jan untouched. Without it, finishing one month
+    # either cancelled nothing or cancelled everything.
+    #
+    # Both null on rows written before this existed, and on Vasool chase
+    # steps; the engine treats null exactly as it always has.
+    stage: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    anchor_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     # ---- Per-step overrides (Vasool, phase 5) ----
     #
@@ -199,6 +218,7 @@ class Occurrence(Base):
         # The escalation loop's query.
         Index("ix_occurrences_escalation", "status", "next_attempt_at"),
         Index("ix_occurrences_reminder_id", "reminder_id"),
+        Index("ix_occurrences_reminder_anchor", "reminder_id", "anchor_date"),
         Index("ix_occurrences_status", "status"),
     )
 

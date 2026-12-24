@@ -18,6 +18,11 @@ Three jobs, matching the three loops in the engine:
     escalate    every minute   what was sent and not answered
     top up      nightly        the next 60 days of occurrences
 
+Plus one housekeeping job, not part of the engine:
+
+    templates   every WHATSAPP_TEMPLATE_SYNC_MINUTES (0 = off)
+                re-read WhatsApp template approvals from Meta, read-only
+
 The heartbeat is the fourth thing this process does, and the plan calls it the
 single most important item in hardening: a dead scheduler fails silently. No
 reminders go out, nobody is told, and the first report comes days later from a
@@ -32,7 +37,7 @@ a heartbeat into a system that is already trusted is how it gets skipped.
 import asyncio
 import json
 import signal
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -88,6 +93,24 @@ class SchedulerService:
             logger.info("nightly_top_up", occurrences_written=written)
         except Exception as exc:
             logger.exception("top_up_failed", error=str(exc))
+
+    async def run_template_sync(self) -> None:
+        """
+        Re-read WhatsApp template approvals from Meta for every account.
+
+        Read-only at Meta. A failed account keeps its last good statuses and
+        records the error (services/whatsapp_approvals.sync_and_record), so a
+        Meta outage can never make reminders use a template Meta refused.
+        """
+        from app.database import async_session_factory
+        from app.services.whatsapp_approvals import sync_all
+
+        try:
+            results = await sync_all(async_session_factory, trigger="scheduled")
+            if results:
+                logger.info("whatsapp_template_sync_pass", results=results)
+        except Exception as exc:
+            logger.exception("whatsapp_template_sync_failed", error=str(exc))
 
     async def run_standing_billing(self) -> None:
         """
@@ -244,6 +267,21 @@ class SchedulerService:
             # about them.
             misfire_grace_time=3600,
         )
+
+        # WhatsApp template approvals. Off when the interval is 0. First run a
+        # minute after start, so a restarted scheduler is not hours behind.
+        if settings.WHATSAPP_TEMPLATE_SYNC_MINUTES > 0:
+            self.scheduler.add_job(
+                self.run_template_sync,
+                "interval",
+                minutes=settings.WHATSAPP_TEMPLATE_SYNC_MINUTES,
+                next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1),
+                id="whatsapp_template_sync",
+                name="WhatsApp template approvals — re-read from Meta",
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=600,
+            )
 
     async def start(self) -> None:
         settings = get_settings()

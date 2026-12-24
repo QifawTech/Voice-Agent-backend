@@ -22,6 +22,10 @@ import sys
 import time
 
 SUITES = [
+    "test_reminder_timekeeping.py",
+    "test_reminder_intents.py",
+    "test_reminder_engine.py",
+    "test_vasool.py",
     "test_tenancy_guards.py",
     "test_tenancy_integration.py",
 ]

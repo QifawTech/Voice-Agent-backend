@@ -17,22 +17,33 @@ Catching those at the edge turns each one into a 422 with a sentence someone
 can act on, rather than a quiet absence discovered weeks later.
 """
 
+import re
 from datetime import date, datetime, time
+from decimal import Decimal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.models.agent import AGENT_TYPES
 from app.models.reminder import (
-    CATEGORIES,
     DEFAULT_CHANNEL_LADDER,
     SCHEDULE_KINDS,
 )
 from app.services.channels import CHANNEL_NAMES
 from app.services.occurrence_generator import (
     InvalidSchedule,
+    normalise_advance_days,
+    normalise_follow_up_days,
     normalise_warn_before_days,
+    shortest_repeat_gap_days,
     validate_rrule,
+)
+from app.services.reminder_intents import (
+    CREATABLE_INTENTS,
+    DEFAULT_CURRENCY,
+    MAX_LEAD_MINUTES,
+    allows_overdue,
+    default_intent_for,
 )
 from app.services.timekeeping import UnknownTimezone, validate_timezone
 
@@ -42,6 +53,10 @@ def check_schedule(
     rrule: str | None,
     due_date: date | None,
     warn_before_days: list[int] | None,
+    *,
+    follow_up_days: list[int] | None = None,
+    lead_minutes: int | None = 0,
+    intent: str | None = None,
 ) -> list[int] | None:
     """
     Check that a schedule is one the generator can actually expand, and return
@@ -55,6 +70,25 @@ def check_schedule(
     Raises ValueError, so it reads as a 422 wherever Pydantic calls it.
     """
     try:
+        follow = normalise_follow_up_days(follow_up_days)
+        if follow and intent and not allows_overdue(intent):
+            raise InvalidSchedule(
+                f"Follow-ups after the date do not fit a '{intent}' reminder. "
+                "There is nothing to chase once a flight has left or a "
+                "birthday has passed."
+            )
+        lead = int(lead_minutes or 0)
+        if lead < 0 or lead > MAX_LEAD_MINUTES:
+            raise InvalidSchedule(
+                "Send-before must be under a day. For a day or more ahead, "
+                "use an advance warning instead."
+            )
+
+        if schedule_kind == "once":
+            if due_date is None:
+                raise InvalidSchedule("A one-time reminder needs a date.")
+            return normalise_advance_days(warn_before_days)
+
         if schedule_kind == "repeating":
             if not rrule:
                 raise InvalidSchedule(
@@ -62,7 +96,20 @@ def check_schedule(
                     "FREQ=MONTHLY;BYMONTHDAY=5 for the 5th of each month."
                 )
             validate_rrule(rrule)
-            return warn_before_days
+            ahead = normalise_advance_days(warn_before_days)
+            if ahead or follow:
+                gap = shortest_repeat_gap_days(rrule)
+                if ahead and max(ahead) >= gap:
+                    raise InvalidSchedule(
+                        f"A warning {max(ahead)} days ahead would land on or "
+                        "before the previous repeat. Use a shorter warning."
+                    )
+                if follow and max(follow) >= gap:
+                    raise InvalidSchedule(
+                        f"A follow-up {max(follow)} days after would land on "
+                        "or after the next repeat. Use a shorter follow-up."
+                    )
+            return ahead
 
         if schedule_kind == "expiry":
             if due_date is None:
@@ -80,6 +127,61 @@ def check_schedule(
         raise ValueError(str(exc)) from exc
 
     return warn_before_days
+
+
+_CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,29}$")
+
+
+def check_category(v: str) -> str:
+    """
+    Category is an open label now, not a fixed list. A new domain is a new
+    word, not a code change. It only has to be a short lowercase slug.
+    """
+    v = (v or "").strip().lower()
+    if not _CATEGORY_PATTERN.match(v):
+        raise ValueError(
+            "A category is a short lowercase word, such as health, bills or vehicle."
+        )
+    return v
+
+
+def check_intent(v: str | None) -> str | None:
+    if v is None:
+        return None
+    if v not in CREATABLE_INTENTS:
+        raise ValueError(
+            f"Unknown intent '{v}'. One of: {', '.join(CREATABLE_INTENTS)}."
+        )
+    return v
+
+
+def check_currency(v: str | None) -> str | None:
+    if v is None:
+        return None
+    v = v.strip().upper()
+    if not re.fullmatch(r"[A-Z]{3}", v):
+        raise ValueError("Currency is a three-letter code, such as INR.")
+    return v
+
+
+def check_preset(value: str | None) -> str | None:
+    """An empty preset is none; an unknown one is refused, not silently ignored."""
+    if value is None or not value.strip():
+        return None
+    from app.services.reminder_presets import PRESETS_BY_ID
+
+    value = value.strip()
+    if value not in PRESETS_BY_ID:
+        raise ValueError(f"Unknown preset '{value}'.")
+    return value
+
+
+def clean_text(v: str | None) -> str | None:
+    """Trim the edges and nothing else. Never rewrite what the user wrote."""
+    if v is None:
+        return None
+    v = v.strip()
+    return v or None
 
 
 # ----------------------------------------------------------------
@@ -117,6 +219,14 @@ class AgentCreate(BaseModel):
                 "A slug may contain only letters, numbers and hyphens."
             )
         return cleaned
+
+
+class AgentDeleted(BaseModel):
+    id: UUID
+    name: str
+    # Reminders and payment chases that were still waiting to go out, and now
+    # will not. Shown to the owner so "delete" says what it stopped.
+    cancelled: int
 
 
 class AgentUpdate(BaseModel):
@@ -166,7 +276,12 @@ class PersonCreate(BaseModel):
     whatsapp: str | None = Field(default=None, max_length=20)
     email: EmailStr | None = None
 
-    language: str = Field(default="en", max_length=10)
+    # Full name ("english", "tamil", …) is what the voice pipeline reads. The
+    # two-letter codes are still accepted on the way in — spoken_language() in
+    # message_builder.py maps them — but the default spells it out so a person
+    # created without a language is not stored in a form the dashboard then
+    # has to translate back.
+    language: str = Field(default="english", max_length=10)
     timezone: str = Field(default="Asia/Kolkata", max_length=64)
 
     quiet_hours_start: time = time(22, 0)
@@ -281,6 +396,36 @@ class ReminderCreate(BaseModel):
     category: str = Field(default="personal")
     notes: str | None = None
 
+    intent: str | None = Field(
+        default=None,
+        description=(
+            "What the person is meant to do: " + ", ".join(CREATABLE_INTENTS)
+            + ". Defaults from the category when left out."
+        ),
+    )
+    amount: Decimal | None = Field(default=None, ge=0, le=Decimal("999999999999.99"))
+    currency: str | None = Field(default=None, description="Three letters. INR if an amount is given without one.")
+    reason: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Optional. If empty, the preset's or the intent's default reason is used.",
+    )
+    instructions: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="Shown to the person exactly as written, e.g. a prescribed dose.",
+    )
+    preset_id: str | None = Field(
+        default=None,
+        max_length=60,
+        description="The preset that filled the form, e.g. 'passport'. Supplies its default reason.",
+    )
+    lead_minutes: int = Field(default=0, ge=0, le=MAX_LEAD_MINUTES)
+    follow_up_days: list[int] | None = Field(
+        default=None,
+        description="Bounded follow-ups after the date, in days, e.g. [1, 3, 7].",
+    )
+
     schedule_kind: str = Field(default="repeating", description=" | ".join(SCHEDULE_KINDS))
     rrule: str | None = Field(
         default=None,
@@ -312,11 +457,22 @@ class ReminderCreate(BaseModel):
     @field_validator("category")
     @classmethod
     def known_category(cls, v: str) -> str:
-        if v not in CATEGORIES:
-            raise ValueError(
-                f"Unknown category '{v}'. One of: {', '.join(CATEGORIES)}."
-            )
-        return v
+        return check_category(v)
+
+    @field_validator("intent")
+    @classmethod
+    def known_intent(cls, v: str | None) -> str | None:
+        return check_intent(v)
+
+    @field_validator("currency")
+    @classmethod
+    def known_currency(cls, v: str | None) -> str | None:
+        return check_currency(v)
+
+    @field_validator("reason", "instructions", "notes")
+    @classmethod
+    def trimmed(cls, v: str | None) -> str | None:
+        return clean_text(v)
 
     @field_validator("schedule_kind")
     @classmethod
@@ -348,6 +504,11 @@ class ReminderCreate(BaseModel):
             )
         return v
 
+    @field_validator("preset_id")
+    @classmethod
+    def known_preset(cls, v: str | None) -> str | None:
+        return check_preset(v)
+
     @field_validator("timezone")
     @classmethod
     def real_timezone(cls, v: str | None) -> str | None:
@@ -365,9 +526,20 @@ class ReminderCreate(BaseModel):
         due_date, or an expiry with only an rrule, would be accepted by every
         field validator above and then generate nothing at all.
         """
+        if self.intent is None:
+            self.intent = default_intent_for(self.category)
+        if self.amount is not None and self.currency is None:
+            self.currency = DEFAULT_CURRENCY
         self.warn_before_days = check_schedule(
-            self.schedule_kind, self.rrule, self.due_date, self.warn_before_days
+            self.schedule_kind,
+            self.rrule,
+            self.due_date,
+            self.warn_before_days,
+            follow_up_days=self.follow_up_days,
+            lead_minutes=self.lead_minutes,
+            intent=self.intent,
         )
+        self.follow_up_days = normalise_follow_up_days(self.follow_up_days) or None
         return self
 
 
@@ -388,6 +560,15 @@ class ReminderUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
     category: str | None = None
     notes: str | None = None
+
+    intent: str | None = None
+    amount: Decimal | None = Field(default=None, ge=0, le=Decimal("999999999999.99"))
+    currency: str | None = None
+    reason: str | None = Field(default=None, max_length=500)
+    instructions: str | None = Field(default=None, max_length=1000)
+    preset_id: str | None = Field(default=None, max_length=60)
+    lead_minutes: int | None = Field(default=None, ge=0, le=MAX_LEAD_MINUTES)
+    follow_up_days: list[int] | None = None
 
     schedule_kind: str | None = None
     rrule: str | None = None
@@ -414,13 +595,22 @@ class ReminderUpdate(BaseModel):
     @field_validator("category")
     @classmethod
     def known_category(cls, v: str | None) -> str | None:
-        if v is None:
-            return None
-        if v not in CATEGORIES:
-            raise ValueError(
-                f"Unknown category '{v}'. One of: {', '.join(CATEGORIES)}."
-            )
-        return v
+        return None if v is None else check_category(v)
+
+    @field_validator("intent")
+    @classmethod
+    def known_intent(cls, v: str | None) -> str | None:
+        return check_intent(v)
+
+    @field_validator("currency")
+    @classmethod
+    def known_currency(cls, v: str | None) -> str | None:
+        return check_currency(v)
+
+    @field_validator("reason", "instructions", "notes")
+    @classmethod
+    def trimmed(cls, v: str | None) -> str | None:
+        return clean_text(v)
 
     @field_validator("schedule_kind")
     @classmethod
@@ -456,6 +646,11 @@ class ReminderUpdate(BaseModel):
             )
         return v
 
+    @field_validator("preset_id")
+    @classmethod
+    def known_preset(cls, v: str | None) -> str | None:
+        return check_preset(v)
+
     @field_validator("timezone")
     @classmethod
     def real_timezone(cls, v: str | None) -> str | None:
@@ -478,8 +673,14 @@ class ReminderUpdate(BaseModel):
                 "warn_before_days",
                 "time_of_day",
                 "timezone",
+                "lead_minutes",
+                "follow_up_days",
             }
         )
+
+    def touches_rules(self) -> bool:
+        """Whether the merged schedule must be re-checked (timing or intent)."""
+        return self.touches_schedule() or "intent" in self.model_fields_set
 
 
 class ReminderResponse(BaseModel):
@@ -491,10 +692,19 @@ class ReminderResponse(BaseModel):
     title: str
     category: str
     notes: str | None
+    intent: str | None
+    effective_intent: str
+    amount: Decimal | None
+    currency: str | None
+    reason: str | None
+    instructions: str | None
+    preset_id: str | None = None
     schedule_kind: str
     rrule: str | None
     due_date: date | None
     warn_before_days: list | None
+    follow_up_days: list | None
+    lead_minutes: int
     time_of_day: time
     timezone: str
     channel_ladder: list
@@ -543,6 +753,8 @@ class OccurrenceResponse(BaseModel):
     due_at: datetime
     local_due_at: datetime
     offset_days: int | None
+    stage: str | None = None
+    anchor_date: date | None = None
     status: str
     attempt_no: int
     attempts_made: int

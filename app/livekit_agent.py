@@ -357,7 +357,7 @@ SARVAM_LANGUAGE_MAP = {
 }
 
 
-def get_stt_plugin(language: str):
+def get_stt_plugin(language: str, keyterms: list[str] | None = None):
     """
     Get the appropriate STT plugin for the language.
 
@@ -373,10 +373,33 @@ def get_stt_plugin(language: str):
     Set STT_ENGLISH_ENGINE=sarvam to go back to Sarvam for English — worth
     trying if Deepgram mishears strongly accented Indian English, which is the
     one thing Sarvam's en-IN model is better at.
+
+    Which Sarvam connection: SARVAM_STT_CONNECTION=legacy (default) or
+    realtime. The legacy one cuts off a short first word ("ஓ அப்படியா" came
+    back as "அப்படியா") and heard nothing on 3 of 5 phone-quality clips; the
+    realtime one did neither in the 26 Nov test. See app/services/sarvam_realtime_stt.py. `keyterms` are words the
+    caller is likely to say that are not ordinary Tamil — the business name,
+    the person's name — and only the realtime connection uses them.
     """
     if language in SARVAM_LANGUAGE_MAP and not (
         language == "english" and os.environ.get("STT_ENGLISH_ENGINE", "deepgram") == "deepgram"
     ):
+        if os.environ.get("SARVAM_STT_CONNECTION", "legacy").lower() == "realtime":
+            from app.services.sarvam_realtime_stt import SarvamRealtimeSTT
+
+            logger.info(
+                f"STT: Sarvam realtime connection, {SARVAM_LANGUAGE_MAP[language]}, "
+                f"keyterms={keyterms or []}"
+            )
+            return SarvamRealtimeSTT(
+                language=SARVAM_LANGUAGE_MAP[language],
+                mode=os.environ.get("SARVAM_STT_MODE", "transcribe"),
+                keyterms=keyterms,
+                # Silence before Sarvam ends a sentence. Its default of 1000
+                # ms added ~0.65 s to every reply; 600 ms keeps a breath in
+                # one piece and costs ~0.2 s over the old connection.
+                silence_duration_ms=int(os.environ.get("SARVAM_STT_SILENCE_MS", "600")),
+            )
         return sarvam.STT(language=SARVAM_LANGUAGE_MAP[language])
     # Default: English via Deepgram
     return deepgram.STT(model=os.environ.get("DEEPGRAM_STT_MODEL_NAME", "nova-3"), language="en-US")
@@ -996,10 +1019,31 @@ async def entrypoint(ctx: JobContext):
 #
 # ──────────────────────────────────────────────────────────────
 
+async def request_fnc(req) -> None:
+    """
+    Decide whether this worker takes a room.
+
+    The problem: this worker has no dispatch name, so LiveKit offers it every
+    room on the server, including the ones made for reminder calls. A
+    reminder room has its own agent (app/reminder_agent.py) already in it.
+    Taking that room as well would put a restaurant agent on Amma's 9pm call,
+    talking over the reminder and offering her the menu.
+
+    Reminder rooms are named "nudge-..." by the call channel and by the
+    dashboard's test call, so those are turned down here.
+    """
+    if (req.room.name or "").startswith("nudge-"):
+        logger.info(f"Not taking room {req.room.name}: it is a reminder call")
+        await req.reject()
+        return
+    await req.accept()
+
+
 if __name__ == "__main__":
     cli.run_app(
         WorkerOptions(
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
+            request_fnc=request_fnc,
         )
     )

@@ -36,12 +36,18 @@ from livekit import api
 from livekit.api.twirp_client import SipCallError, TwirpError
 
 from app.config import get_settings
+from app.services.channel_settings import CallSettings, agent_of, resolve
 from app.logger import get_logger
 from app.models.occurrence import Occurrence
 from app.models.person import Person
 from app.models.reminder import Reminder
 from app.services.channels.base import SendResult
-from app.services.message_builder import Message, build_spoken
+from app.services.message_builder import (
+    Message,
+    build_spoken,
+    business_name,
+    call_style_of,
+)
 
 logger = get_logger(__name__)
 
@@ -103,7 +109,18 @@ class VoiceChannel:
         )
 
     def is_configured(self) -> bool:
-        return get_settings().calling_configured
+        """Whether the platform phone line exists. Kept for callers with no reminder."""
+        return resolve("call").ready
+
+    def readiness_for(self, reminder: Reminder | None) -> tuple[bool, str | None]:
+        """
+        Whether this reminder's agent can place a call, and if not, why.
+
+        The caller number is the agent's own when the owner saved one in
+        Agent config; the phone line (trunk) is usually the platform's.
+        """
+        resolved = resolve("call", agent_of(reminder))
+        return resolved.ready, resolved.reason
 
     async def send(
         self,
@@ -115,11 +132,12 @@ class VoiceChannel:
     ) -> SendResult:
         settings = get_settings()
 
-        if not settings.calling_configured:
+        resolved = resolve("call", agent_of(reminder))
+        if not resolved.ready:
             return SendResult.skipped(
-                self.provider,
-                "Outbound calling is not configured yet (SIP_OUTBOUND_TRUNK_ID).",
+                self.provider, resolved.reason or "Calling is not set up."
             )
+        line: CallSettings = resolved.settings
 
         number = person.phone
         if not number:
@@ -132,7 +150,14 @@ class VoiceChannel:
         # would drop it into a room the previous agent may still be leaving.
         room_name = f"nudge-{occurrence.id}-{occurrence.attempt_no}"
 
-        script = build_spoken(reminder=reminder, person=person, occurrence=occurrence)
+        # The owner's own opening sentence, if they wrote one, goes into the
+        # script here; tone and facts are read by the worker from voice_config.
+        script = build_spoken(
+            reminder=reminder,
+            person=person,
+            occurrence=occurrence,
+            call_style=call_style_of(reminder),
+        )
         metadata = json.dumps(
             {
                 "kind": "reminder_call",
@@ -140,6 +165,12 @@ class VoiceChannel:
                 "reminder_id": str(reminder.id),
                 "person_id": str(person.id),
                 "person_name": person.name,
+                # Heard back on payment calls ("OK, arshu?"), and not ordinary
+                # Tamil, so the STT is told to expect it. Only payment calls
+                # say a business name; the same check build_spoken uses.
+                "business_name": (
+                    business_name(reminder) if reminder.invoice is not None else None
+                ),
                 "language": script.language,
                 "opening": script.opening,
                 "facts": script.facts,
@@ -182,9 +213,9 @@ class VoiceChannel:
 
             # ---- 2. Dial, and wait for a human ----
             request = api.CreateSIPParticipantRequest(
-                sip_trunk_id=settings.SIP_OUTBOUND_TRUNK_ID,
+                sip_trunk_id=line.trunk_id,
                 sip_call_to=number,
-                sip_number=settings.SIP_FROM_NUMBER or None,
+                sip_number=line.from_number,
                 room_name=room_name,
                 participant_identity=f"phone-{person.id}",
                 participant_name=person.name,

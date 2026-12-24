@@ -54,6 +54,7 @@ from livekit.agents.voice import AgentSession
 from livekit.plugins import openai, silero
 
 from app.config import get_settings
+from app.services.call_style import CallStyle, read_call_style
 from app.services.message_builder import SpokenScript
 from app.services.reminder_prompts import build_call_instructions
 
@@ -141,17 +142,23 @@ class ReminderAgent(FilteredAgent):
         outcome: CallOutcome,
         engine_factory,
         tts_provider: str,
+        style: CallStyle | None = None,
+        test: bool = False,
     ) -> None:
         super().__init__(
             language=script.language,
             tts_provider=tts_provider,
-            instructions=build_call_instructions(script),
+            instructions=build_call_instructions(script, style),
         )
         self._script = script
         self._occurrence_id = occurrence_id
         self._person_name = person_name
         self._outcome = outcome
         self._engine_factory = engine_factory
+        # A test call from the dashboard. The owner is hearing what Amma would
+        # hear, so the conversation runs exactly the same, but nothing is
+        # written: a test "yes, I took it" must never tick a real reminder.
+        self._test = test
 
     @function_tool()
     async def mark_done(self, context: RunContext) -> str:
@@ -160,6 +167,10 @@ class ReminderAgent(FilteredAgent):
 
         Call this only when they have clearly said so. Never on a guess.
         """
+        if self._test:
+            self._outcome.answer = "done"
+            logger.info(f"TEST CALL done (not recorded) person={self._person_name}")
+            return "Recorded as done."
         engine = self._engine_factory()
         changed = await engine.mark_done(self._occurrence_id, channel="call")
         self._outcome.answer = "done"
@@ -185,6 +196,10 @@ class ReminderAgent(FilteredAgent):
         Call this when they say they are busy, will do it later, or ask to be
         reminded again.
         """
+        if self._test:
+            self._outcome.answer = "snoozed"
+            logger.info(f"TEST CALL snoozed (not recorded) person={self._person_name}")
+            return "Put off for an hour."
         engine = self._engine_factory()
         until = await engine.snooze(self._occurrence_id, channel="call")
         self._outcome.answer = "snoozed"
@@ -257,6 +272,9 @@ async def entrypoint(ctx: JobContext) -> None:
     script = _script_from_metadata(metadata)
     person_name = metadata.get("person_name") or "there"
     voice_config = metadata.get("voice_config") or {}
+    # Set only by the dashboard's test call (routes/agent_tests.py), never by
+    # the engine. See ReminderAgent: the call is real, the record is not.
+    is_test = metadata.get("test") is True
 
     # Parsed to a real UUID here rather than passed through as a string. The
     # occurrence id is what mark_done writes against, and a string that looks
@@ -307,8 +325,19 @@ async def entrypoint(ctx: JobContext) -> None:
         "male" if str(voice_config.get("voice_gender", "female")).lower() == "male"
         else "female"
     )
-    voice = voice_config.get("voice") or None
-    tts_model = voice_config.get("tts_model") or None
+    # The dashboard saves an agent's voice in the same shape as a restaurant's:
+    # one voice per language under `voices`, or an ElevenLabs voice id and
+    # model. One agent can ring Amma in Tamil and someone else in English, and
+    # a Sarvam Tamil speaker is not a valid English voice, so the voice is
+    # looked up for this call's language. The flat `voice` / `tts_model` keys
+    # are the older shape, still read so nothing saved earlier stops working.
+    if tts_provider == "elevenlabs":
+        voice = voice_config.get("elevenlabs_voice_id") or voice_config.get("voice") or None
+        tts_model = voice_config.get("elevenlabs_model") or voice_config.get("tts_model") or None
+    else:
+        voices = voice_config.get("voices") or {}
+        voice = voices.get(script.language) or voice_config.get("voice") or None
+        tts_model = voice_config.get("tts_model") or None
     try:
         pace = float(voice_config.get("pace") or 1.0)
     except (TypeError, ValueError):
@@ -318,7 +347,13 @@ async def entrypoint(ctx: JobContext) -> None:
     # sentence. Clamped to what the TTS models accept.
     pace = max(0.5, min(2.0, pace))
 
-    stt_plugin = get_stt_plugin(script.language)
+    # Words the person may say back that a general Tamil model would spell as
+    # something else: their own name, and on a payment call the business's
+    # ("arshu" came back as அரசு and பரசு on phone audio without this).
+    stt_plugin = get_stt_plugin(
+        script.language,
+        keyterms=[person_name if person_name != "there" else "", metadata.get("business_name") or ""],
+    )
     tts_plugin = get_tts_plugin(
         script.language,
         tts_provider=tts_provider,
@@ -346,6 +381,11 @@ async def entrypoint(ctx: JobContext) -> None:
         outcome=outcome,
         engine_factory=engine_factory,
         tts_provider=tts_provider,
+        # Tone, "who is calling" and extra facts, as the owner set them on the
+        # agent. The opening sentence is not read here: it was already put
+        # into script.opening by build_spoken, before the call was placed.
+        style=read_call_style(voice_config),
+        test=is_test,
     )
 
     session = AgentSession(
@@ -392,12 +432,17 @@ async def entrypoint(ctx: JobContext) -> None:
         await asyncio.wait_for(
             ctx.wait_for_participant(), timeout=settings.CALL_RINGING_TIMEOUT_SECONDS
         )
-    except asyncio.TimeoutError:
+    # RuntimeError is LiveKit's "room disconnected while waiting": the line
+    # went dead before anyone arrived (a phone hung up mid-ring, a test tab
+    # closed). Same outcome as nobody joining, and left unhandled it took
+    # the job down with a traceback instead of recording a missed call.
+    except (asyncio.TimeoutError, RuntimeError):
         logger.warning(
             f"Nobody joined room {ctx.room.name} within "
             f"{settings.CALL_RINGING_TIMEOUT_SECONDS}s — nothing was said"
         )
-        await _record(session_factory, occurrence_id, metadata, outcome, started, answered=False)
+        if not is_test:
+            await _record(session_factory, occurrence_id, metadata, outcome, started, answered=False)
         await db_engine.dispose()
         return
 
@@ -440,8 +485,35 @@ async def entrypoint(ctx: JobContext) -> None:
     except Exception as exc:  # pragma: no cover - closing must not lose the record
         logger.warning(f"Could not close the session cleanly: {exc}")
 
-    await _record(session_factory, occurrence_id, metadata, outcome, started, answered=True)
+    if is_test:
+        logger.info(
+            f"TEST CALL ended answer={outcome.answer} human_spoke={outcome.human_spoke} "
+            f"turns={outcome.turns} — nothing recorded"
+        )
+    else:
+        await _record(session_factory, occurrence_id, metadata, outcome, started, answered=True)
     await db_engine.dispose()
+    await _hang_up(ctx)
+
+
+async def _hang_up(ctx: JobContext) -> None:
+    """
+    End the call for everyone in it.
+
+    The problem this fixes: closing the agent's session only stops the agent
+    talking. The phone stays connected, silent, until the carrier's hard limit
+    (CALL_MAX_DURATION_SECONDS) cuts it, and every one of those seconds is
+    billed. Amma would also be left holding a silent line, wondering if
+    someone is still there. Deleting the room disconnects every participant,
+    which is what puts the phone down.
+
+    Never raises: by the time this runs the reminder is answered and recorded,
+    and a failed hang-up must not turn that into a crashed job.
+    """
+    try:
+        await ctx.delete_room()
+    except Exception as exc:  # pragma: no cover - the line is cut at max duration anyway
+        logger.warning(f"Could not hang up room {ctx.room.name}: {exc}")
 
 
 async def _record(

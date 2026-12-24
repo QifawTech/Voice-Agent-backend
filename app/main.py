@@ -316,6 +316,8 @@ def create_app() -> FastAPI:
     from app.routes.vasool import router as vasool_router
     from app.routes.whatsapp import router as whatsapp_router
     from app.routes.agent_config import router as agent_config_router
+    from app.routes.agent_tests import router as agent_tests_router
+    from app.routes.instruction_builder import router as instruction_builder_router
 
     app.include_router(auth_router)
     app.include_router(tenant_router)
@@ -330,6 +332,8 @@ def create_app() -> FastAPI:
     app.include_router(vasool_router)
     app.include_router(whatsapp_router)
     app.include_router(agent_config_router)
+    app.include_router(agent_tests_router)
+    app.include_router(instruction_builder_router)
 
     logger.info("fastapi_app_created", routes=len(app.routes))
 

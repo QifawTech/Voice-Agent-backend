@@ -77,5 +77,8 @@ env-switch.txt
 # Personal learning notes (not part of the app)
 notes.md
 
+# Audio saved by SARVAM_STT_DEBUG_DIR (voice recordings, never commit)
+stt_debug/
+
 # Test-only settings: throwaway values, no secrets. Needed by CI.
 !.env.test

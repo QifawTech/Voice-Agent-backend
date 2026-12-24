@@ -25,9 +25,12 @@ SUITES = [
     "test_reminder_timekeeping.py",
     "test_reminder_intents.py",
     "test_reminder_engine.py",
+    "test_reminder_voice.py",
     "test_vasool.py",
     "test_tenancy_guards.py",
     "test_tenancy_integration.py",
+    "test_call_style.py",
+    "test_instruction_builder.py",
 ]
 
 

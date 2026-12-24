@@ -5,6 +5,7 @@ Loads all settings from environment variables / .env file using pydantic-setting
 Validates required fields at startup and provides typed access throughout the app.
 """
 
+import os
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -13,7 +14,9 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        # APP_ENV_FILE lets the test suite load .env.test instead of the real
+        # .env, so no test ever runs with production credentials. See testenv.py.
+        env_file=os.environ.get("APP_ENV_FILE", ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",

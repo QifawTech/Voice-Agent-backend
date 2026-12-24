@@ -6,9 +6,23 @@ on:
       - main
   workflow_dispatch:
 
+# One deploy at a time. A second push waits for the first to finish instead of
+# two deploys racing on the same server.
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
 jobs:
+  # Job 0: the test gate. Every automated suite, against throwaway Postgres
+  # and Redis, with no secrets (no `secrets: inherit`). Runs for a push to
+  # main AND for a manual run. If it fails, nothing below runs, nothing is
+  # built or pushed, and the workflow is marked failed.
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   # Job 1: GitHub Server-il Build aagi ECR-kku pogum (EC2 Load kuraikka)
   build-and-push:
+    needs: tests
     runs-on: ubuntu-latest
     outputs:
       registry: ${{ steps.login-ecr.outputs.registry }}
@@ -38,7 +52,9 @@ jobs:
 
   # Job 2: EC2 Server-il Auto Deploy aagum (SSH vazhiyaaga)
   deploy:
-    needs: build-and-push
+    # Listing tests here too: even if build-and-push's own condition is ever
+    # loosened, the deploy still cannot run without a passing test gate.
+    needs: [tests, build-and-push]
     runs-on: ubuntu-latest
     steps:
       - name: Configure AWS Credentials

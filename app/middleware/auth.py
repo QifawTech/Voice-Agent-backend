@@ -30,12 +30,17 @@ from app.services.security import verify_access_token
 
 logger = get_logger(__name__)
 
-# HTTPBearer extracts "Bearer <token>" from the Authorization header
-security_scheme = HTTPBearer()
+# HTTPBearer extracts "Bearer <token>" from the Authorization header.
+#
+# auto_error=False so a request with no token at all is answered here, with
+# 401 "not logged in", instead of by HTTPBearer with 403 "forbidden". 403
+# means "logged in, but not allowed", and the dashboard only signs you out on
+# 401 — so a missing token used to look like a permissions problem.
+security_scheme = HTTPBearer(auto_error=False)
 
 
 async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> AdminUser:
     """
@@ -45,6 +50,12 @@ async def get_current_user(
         HTTPException 401: If token is missing, invalid, or expired.
         HTTPException 401: If the user doesn't exist or is inactive.
     """
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not logged in",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     token = credentials.credentials
 
     # Verify the JWT

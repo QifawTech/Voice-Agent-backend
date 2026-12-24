@@ -1,0 +1,40 @@
+# Isolated Postgres for automated tests. Separate from the dev database:
+# different container, different port (5433), different user, and its data
+# lives in memory, so every `up` starts empty.
+#
+#   docker compose -f docker-compose.test.yml up -d
+#   DATABASE_URL=postgresql+asyncpg://voice_test:voice_test@localhost:5433/voice_agent_test python -m alembic upgrade head
+#   python test_reminder_engine.py
+#   docker compose -f docker-compose.test.yml down
+
+services:
+  postgres-test:
+    image: postgres:16-alpine
+    container_name: voice_agent_postgres_test
+    environment:
+      POSTGRES_USER: voice_test
+      POSTGRES_PASSWORD: voice_test
+      POSTGRES_DB: voice_agent_test
+    ports:
+      - "127.0.0.1:5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voice_test -d voice_agent_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # Isolated Redis for tests (the sales queue and its per-chat lock). Port
+  # 6380, nothing written to disk, so it never shares data with the dev Redis.
+  redis-test:
+    image: redis:7-alpine
+    container_name: voice_agent_redis_test
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

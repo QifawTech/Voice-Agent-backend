@@ -68,8 +68,13 @@ def setup_logging(debug: bool = False) -> None:
     root_logger.addHandler(handler)
     root_logger.setLevel(logging.DEBUG if debug else logging.INFO)
 
+    # Show method, endpoint and status for local API requests. Production
+    # keeps the quieter access-log setting.
+    logging.getLogger("uvicorn.access").setLevel(
+        logging.INFO if debug else logging.WARNING
+    )
+
     # Quiet noisy third-party loggers
-    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
     logging.getLogger("sqlalchemy.engine").setLevel(
         logging.INFO if debug else logging.WARNING
     )

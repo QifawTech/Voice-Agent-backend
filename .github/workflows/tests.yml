@@ -1,0 +1,102 @@
+name: Backend tests
+
+# The gate every change passes before it can reach production.
+#
+# Runs on every pull request, on every push except to main, by hand, and — as
+# a called workflow — as the first job of deploy.yml. A push to main runs it
+# there instead of here, so it runs once per push, and the deploy cannot start
+# until it passes.
+#
+# Isolation:
+#   - Its own throwaway Postgres (5433) and Redis (6380), data in memory.
+#   - The settings in .env.test only. No repository secrets are passed in: the
+#     job has no AWS keys, no Meta token, no LLM key. deploy.yml calls it
+#     without `secrets: inherit` on purpose.
+#   - testenv.py refuses any network connection that is not to this machine,
+#     so no test can message a real person, even by mistake.
+#   - Read-only access to the repository.
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Automated suites (isolated Postgres + Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: voice_test
+          POSTGRES_PASSWORD: voice_test
+          POSTGRES_DB: voice_agent_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U voice_test -d voice_agent_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      # Pinned here as well as in .env.test, so a stray repository variable can
+      # never point the suites at a real database or turn live calls on.
+      DATABASE_URL: postgresql+asyncpg://voice_test:voice_test@localhost:5433/voice_agent_test
+      REDIS_URL: redis://localhost:6380/0
+      ENVIRONMENT: test
+      # Alembic imports the app's settings, which need SECRET_KEY and
+      # ENCRYPTION_KEY. CI has no .env, so point it at the throwaway values in
+      # .env.test (testenv.py does the same for the suites themselves).
+      APP_ENV_FILE: .env.test
+      ALLOW_LIVE_CALLS: ""
+      PYTHONIOENCODING: utf-8
+
+    defaults:
+      run:
+        shell: bash   # -e and -o pipefail: any failing command fails the step
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"   # matches the Dockerfile
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Refuse to run against anything but the throwaway services
+        run: |
+          case "$DATABASE_URL" in *localhost:5433/voice_agent_test) ;; *) echo "DATABASE_URL is not the test database"; exit 1;; esac
+          case "$REDIS_URL" in redis://localhost:6380/*) ;; *) echo "REDIS_URL is not the test Redis"; exit 1;; esac
+          test -z "$ALLOW_LIVE_CALLS"
+
+      - name: Migrate the test database (up, down to the previous head, up again)
+        run: |
+          python -m alembic upgrade head
+          python -m alembic downgrade -1
+          python -m alembic upgrade head
+
+      - name: Run every automated suite
+        # run_tests.py exits non-zero if any suite fails or is missing, and
+        # prints each suite's own result, so a failure is named in the log.
+        run: python run_tests.py

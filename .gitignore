@@ -62,8 +62,8 @@ logs/
 /fix_tenant_config.py
 /get_credentials.py
 
-# Ad-hoc tests and manual test pages
-/test_*.py
+# Manual test pages. The test_*.py scripts ARE committed: they are the
+# automated suites run by run_tests.py and CI (.github/workflows/tests.yml).
 /test_*.html
 
 # production secrets (never commit) — but keep the templates
@@ -76,3 +76,6 @@ env-switch.txt
 
 # Personal learning notes (not part of the app)
 notes.md
+
+# Test-only settings: throwaway values, no secrets. Needed by CI.
+!.env.test

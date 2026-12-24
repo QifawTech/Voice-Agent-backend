@@ -27,7 +27,7 @@
       {"key": "new", "label": "New", "kind": "open"},
       {"key": "discovery", "label": "Discovery", "kind": "open"},
       {"key": "qualified", "label": "Qualified", "kind": "open"},
-      {"key": "demo_scheduled", "label": "Call scheduled", "kind": "open"},
+      {"key": "demo_scheduled", "label": "Call requested", "kind": "open"},
       {"key": "proposal_sent", "label": "Proposal sent", "kind": "open", "ai_may_set": false},
       {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
       {"key": "won", "label": "Won", "kind": "won", "ai_may_set": false},

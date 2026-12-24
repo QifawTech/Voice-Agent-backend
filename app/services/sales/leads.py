@@ -64,7 +64,7 @@ from app.models.sales import (
     SalesMessage,
     SalesSettings,
 )
-from app.services.sales.config import FieldDef, SalesConfig, read_config
+from app.services.sales.config import FieldDef, SalesConfig, quoted, read_config
 
 logger = get_logger(__name__)
 
@@ -604,8 +604,18 @@ def _fmt(d: FieldDef, v) -> str:
     return str(v)
 
 
+def date_confirmed(cfg: SalesConfig, lead: SalesLead | None) -> bool:
+    """Whether a person has confirmed any date of this lead (a visit, a class, an appointment)."""
+    return lead is not None and any(
+        f.type == "date" and ((lead.fields or {}).get(f.key) or {}).get("source") == "owner" for f in cfg.lead_fields)
+
+
 def detail_lines(cfg: SalesConfig, lead: SalesLead, sources: tuple[str, ...] | None = None,
-                 mark_ai: bool = False) -> list[str]:
+                 mark_ai: bool = False, for_ai: bool = False) -> list[str]:
+    """
+    `for_ai`: these lines go into the assistant's instructions. Text values are
+    quoted, and a date nobody confirmed says that it is only a request.
+    """
     out = []
     for f in cfg.lead_fields:
         entry = (lead.fields or {}).get(f.key)
@@ -614,7 +624,13 @@ def detail_lines(cfg: SalesConfig, lead: SalesLead, sources: tuple[str, ...] | N
         if sources is not None and entry.get("source") not in sources:
             continue
         note = " (AI reading, not confirmed)" if mark_ai and entry.get("source") == "ai" else ""
-        out.append(f"{f.label}: {_fmt(f, entry['value'])}{note}")
+        value = _fmt(f, entry["value"])
+        if for_ai:
+            if f.type not in ("money", "number", "date", "boolean"):
+                value = quoted(value)
+            if f.type == "date" and entry.get("source") != "owner":
+                note = " (REQUESTED only; the business has not confirmed it)"
+        out.append(f"{f.label}: {value}{note}")
     return out
 
 
@@ -644,9 +660,9 @@ def memory_lines(cfg: SalesConfig, lead: SalesLead | None, open_questions: list[
     if lead is not None:
         # Kept apart so the assistant never treats its own guess as something
         # the customer said, or something said as something confirmed.
-        confirmed = detail_lines(cfg, lead, ("owner",))
-        said = detail_lines(cfg, lead, ("customer",))
-        guessed = detail_lines(cfg, lead, ("ai",))
+        confirmed = detail_lines(cfg, lead, ("owner",), for_ai=True)
+        said = detail_lines(cfg, lead, ("customer",), for_ai=True)
+        guessed = detail_lines(cfg, lead, ("ai",), for_ai=True)
         if confirmed:
             lines.append("Confirmed by the business: " + "; ".join(confirmed))
         if said:
@@ -655,7 +671,7 @@ def memory_lines(cfg: SalesConfig, lead: SalesLead | None, open_questions: list[
             lines.append("Your own earlier reading, NOT confirmed by the customer (check before relying on it): "
                          + "; ".join(guessed))
     if open_questions:
-        lines.append("Questions already passed to the owner: " + "; ".join(open_questions[-5:]))
+        lines.append("Questions already passed to the owner: " + "; ".join(quoted(q, 300) for q in open_questions[-5:]))
     return lines
 
 

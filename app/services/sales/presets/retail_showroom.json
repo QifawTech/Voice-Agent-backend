@@ -27,7 +27,7 @@
       {"key": "new", "label": "New", "kind": "open"},
       {"key": "engaged", "label": "Engaged", "kind": "open"},
       {"key": "interested", "label": "Interested", "kind": "open"},
-      {"key": "visit_planned", "label": "Visit planned", "kind": "open"},
+      {"key": "visit_planned", "label": "Visit requested", "kind": "open"},
       {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
       {"key": "purchased", "label": "Purchased", "kind": "won", "ai_may_set": false},
       {"key": "lost", "label": "Lost", "kind": "lost", "ai_may_set": false},

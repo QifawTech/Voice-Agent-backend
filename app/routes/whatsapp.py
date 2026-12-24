@@ -107,7 +107,9 @@ def signature_ok(body: bytes, header: str | None, secret: str) -> bool:
     if prefix != "sha256" or not received:
         return False
     expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, received)
+    # As bytes: compare_digest refuses text with non-English letters in it, and a
+    # stranger's odd header must be a refusal, not a server error.
+    return hmac.compare_digest(expected.encode(), received.encode("utf-8", "replace"))
 
 
 async def _secrets(db: AsyncSession) -> tuple[list[str], list[str]]:
@@ -171,7 +173,8 @@ async def verify_subscription(
 
     # Every token is compared, with no early exit, so the time taken does not
     # reveal which one (if any) matched.
-    matches = [hmac.compare_digest(hub_verify_token, t) for t in verify_tokens]
+    given = hub_verify_token.encode("utf-8", "replace")
+    matches = [hmac.compare_digest(given, t.encode()) for t in verify_tokens]
     if hub_mode == "subscribe" and any(matches):
         logger.info("whatsapp_webhook_verified")
         return Response(content=hub_challenge, media_type="text/plain")
@@ -416,7 +419,9 @@ async def _handle_one(
             # answer it in words: an LLM chatting back is how a service number
             # starts looking like a bot to Meta. The owner's fixed reply
             # ("please tap a button") is sent instead, if he wrote one.
-            logger.info("whatsapp_text_received", wa_id=wa_id)
+            # The last digits are enough to follow a problem; a log is not the
+            # place for people's phone numbers.
+            logger.info("whatsapp_text_received", wa_id=f"...{str(wa_id or '')[-4:]}")
             people = await _people_for_number(wa_id, db=db)
             people = [p for p in people if p.opted_out_at is None]
             if people:

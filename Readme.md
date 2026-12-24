@@ -61,6 +61,10 @@ cp .env.example .env
 ```bash
 alembic upgrade head
 ```
+Run this again after every update that adds a file to `alembic/versions/`, not
+only on the first run. On a database that holds data you care about, take a
+backup first (`pg_dump`). The current head is `c3a7e1f9b2d4` (Sales Phase 6).
+Check where a database is with `alembic current`.
 
 ### 6. Create a Super-Admin (first run only)
 Public signup only ever creates a `tenant_admin`, so the first platform
@@ -128,9 +132,11 @@ Start these in order. Each `uvicorn` / `npm` / worker command needs its **own te
 | # | Terminal | Command (from its folder) | Result |
 |---|----------|---------------------------|--------|
 | 1 | backend | `docker-compose up -d` | Postgres, Redis, LiveKit server |
-| 2 | backend | `alembic upgrade head` | DB schema (first run) |
+| 2 | backend | `alembic upgrade head` | DB schema (first run, and after every update) |
 | 3 | backend | `uvicorn app.main:app --reload --port 8001` | REST API → http://localhost:8001 |
 | 4 | backend | `python -m app.livekit_agent dev` | Real-time voice worker |
+| 4a | backend | `python -m app.scheduler` | Reminder and sales follow-up clock. **Run exactly one.** |
+| 4b | backend | `python -m app.sales_worker` | Answers WhatsApp sales chats. One or more. |
 | 5 | frontend | `npm run dev` | Admin console → http://localhost:5174 |
 
 > **Port note:** the frontend dev server (`5174`) proxies `/api` and `/ws` to the

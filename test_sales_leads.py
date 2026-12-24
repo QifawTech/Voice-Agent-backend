@@ -424,7 +424,7 @@ async def test_capture(w: World):
 
     await chat.send("I will come on 2026-12-26", llm=ScriptLLM(saver({"visit_date": "2026-12-26"})))
     lead = await chat.lead()
-    check("a visit date moves the lead on by rule (Visit planned)", lead.stage == "visit_planned"
+    check("a visit date moves the lead on by rule (Visit requested)", lead.stage == "visit_planned"
           and values(lead)["visit_date"] == "2026-12-26", lead.stage)
     async with w.http() as http:
         resp = await http.patch(f"{w.r()}/leads/{lead.id}", json={"fields": {"budget": "lots"}})

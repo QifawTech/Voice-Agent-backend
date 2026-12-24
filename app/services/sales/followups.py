@@ -65,6 +65,11 @@ logger = get_logger(__name__)
 
 STALE_CLAIM = timedelta(minutes=5)
 TOO_LATE = timedelta(hours=6)  # a date-based follow-up more than this late is not planned
+PLAN_PAGE = 1000  # chats looked at per query while planning
+IN_QUESTION_RETRY = timedelta(hours=1)
+QUESTION_LIMIT = timedelta(days=2)  # after this, an undecided date is dropped, not waited for
+DATE_TRIGGERS = ("callback_due", "date_approaching")
+SILENCE_TRIGGERS = ("no_reply", "stage_stuck")
 REASONS.setdefault("attempts_exceeded", "The rule now allows fewer attempts.")
 
 TRIGGER_WORDS = {
@@ -154,8 +159,27 @@ def validate_rule(data: dict, cfg: SalesConfig, *, saved_ids: set[str], template
             raise RuleError("Times are written as HH:MM, for example 21:00.")
         out[k] = v
     out["enabled"] = bool(out.get("enabled", False))
-    out["cancel_on_reply"] = bool(out.get("cancel_on_reply", trigger != "date_approaching"))
+    # Only silence is answered by a reply. "Thanks!" must not cancel the
+    # callback she asked for, her visit reminder, or a note that an offer ends.
+    out["cancel_on_reply"] = bool(out.get("cancel_on_reply", trigger in SILENCE_TRIGGERS))
+    out["confirmed_date_only"] = bool(out.get("confirmed_date_only", True))
     return out
+
+
+def set_active_since(rule: SalesFollowupRule, before: tuple | None, now: datetime) -> None:
+    """
+    Note when this rule began to count, after its values were changed.
+    `before` is what timing_of() said beforehand (None for a new rule).
+    """
+    if not rule.enabled:
+        rule.active_since = None
+    elif before != timing_of(rule) or rule.active_since is None:
+        rule.active_since = now
+
+
+def timing_of(rule: SalesFollowupRule) -> tuple:
+    """The parts of a rule that decide who is overdue."""
+    return (rule.enabled, rule.trigger, rule.delay_minutes, sorted(rule.stages or []), sorted(rule.campaign_ids or []))
 
 
 def _ok_time(v: str) -> bool:
@@ -179,6 +203,17 @@ def _date_of(lead: SalesLead, key: str) -> date | None:
         return None
 
 
+def _date_confirmed(lead: SalesLead, key: str) -> bool:
+    """Whether a person confirmed this date. What the customer or the AI said does not count."""
+    return ((lead.fields or {}).get(key) or {}).get("source") == "owner"
+
+
+def _date_in_question(lead: SalesLead, key: str) -> bool:
+    """The customer has since asked for a different date, and nobody has decided yet."""
+    asked = ((lead.suggestions or {}).get(key) or {}).get("value")
+    return bool(asked) and str(asked)[:10] != str(((lead.fields or {}).get(key) or {}).get("value"))[:10]
+
+
 async def _cfg_for(db, cache: dict, agent_id) -> SalesConfig:
     if agent_id not in cache:
         row = await db.get(SalesSettings, agent_id)
@@ -195,7 +230,10 @@ async def plan(db, now: datetime) -> int:
     for rule in rules:
         cfg = await _cfg_for(db, cache, rule.agent_id)
         try:
-            made += await _plan_rule(db, rule, cfg, now)
+            # A savepoint: a database error in one rule is undone on its own.
+            # Without it, Postgres would refuse everything after it in this run.
+            async with db.begin_nested():
+                made += await _plan_rule(db, rule, cfg, now)
         except Exception as exc:  # noqa: BLE001 — one bad rule must not stop the others
             logger.exception("sales_followup_plan_failed", rule_id=str(rule.id), error=str(exc))
     return made
@@ -217,17 +255,31 @@ async def _plan_rule(db, rule: SalesFollowupRule, cfg: SalesConfig, now: datetim
     if rule.trigger == "no_reply":
         q = q.where(SalesConversation.last_inbound_at.is_not(None),
                     SalesConversation.last_outbound_at > SalesConversation.last_inbound_at)
-    rows = (await db.execute(q.limit(5000))).all()
-    if not rows:
-        return 0
     delay = timedelta(minutes=rule.delay_minutes)
     tz = automation.zone(cfg)
-    wanted: list[tuple] = []  # (lead, conversation, contact, anchor, base_due)
+    camps: dict = {}
     if rule.trigger == "offer_expiring":
         camps = (await db.execute(select(SalesCampaign).where(
             SalesCampaign.agent_id == rule.agent_id, SalesCampaign.is_active.is_(True),
             SalesCampaign.archived_at.is_(None), SalesCampaign.ends_at > now))).scalars().all()
         camps = {c.id: c for c in camps if not camp_ids or c.id in camp_ids}
+        if not camps:
+            return 0
+    made, last = 0, None
+    while True:
+        # Page by page, so a business with 20,000 open leads has all of them
+        # looked at, not an arbitrary 5,000.
+        page = q if last is None else q.where(SalesConversation.id > last)
+        rows = (await db.execute(page.order_by(SalesConversation.id).limit(PLAN_PAGE))).all()
+        if rows:
+            made += await _plan_page(db, rule, rows, now=now, delay=delay, tz=tz, camps=camps)
+            last = rows[-1][1].id
+        if len(rows) < PLAN_PAGE:
+            return made
+
+
+async def _plan_page(db, rule: SalesFollowupRule, rows, *, now: datetime, delay: timedelta, tz, camps: dict) -> int:
+    wanted: list[tuple] = []  # (lead, conversation, contact, anchor, base_due)
     for lead, conv, contact in rows:
         if rule.trigger == "no_reply":
             wanted.append((lead, conv, contact, f"in:{conv.last_inbound_at.timestamp():.0f}",
@@ -239,6 +291,9 @@ async def _plan_rule(db, rule: SalesFollowupRule, cfg: SalesConfig, now: datetim
             day = _date_of(lead, rule.date_field)
             if day is None:
                 continue
+            if rule.trigger == "date_approaching" and rule.confirmed_date_only and \
+                    not _date_confirmed(lead, rule.date_field):
+                continue  # a request, not an appointment
             base = automation.at_local(day, rule.at_time, tz)
             due = base + delay if rule.trigger == "callback_due" else base - delay
             if due < now - TOO_LATE or (rule.trigger == "date_approaching" and base < now):
@@ -251,7 +306,7 @@ async def _plan_rule(db, rule: SalesFollowupRule, cfg: SalesConfig, now: datetim
             due = camp.ends_at - delay
             if due < now - TOO_LATE:
                 continue
-            wanted.append((lead, conv, contact, f"campaign:{camp.id.hex[:12]}:{camp.ends_at.timestamp():.0f}", due))
+            wanted.append((lead, conv, contact, _campaign_anchor(camp), due))
     if not wanted:
         return 0
     existing = (await db.execute(select(SalesFollowup).where(
@@ -266,6 +321,8 @@ async def _plan_rule(db, rule: SalesFollowupRule, cfg: SalesConfig, now: datetim
     for lead, conv, contact, anchor, base_due in wanted:
         prev = latest.get((conv.id, anchor))
         if prev is None:
+            if rule.trigger in SILENCE_TRIGGERS and rule.active_since and base_due <= rule.active_since:
+                continue  # already overdue when the rule was switched on
             attempt, due = 1, base_due
         elif prev.status == "sent" and prev.attempt < rule.max_attempts and prev.sent_at:
             attempt, due = prev.attempt + 1, prev.sent_at + delay
@@ -284,9 +341,13 @@ async def _plan_rule(db, rule: SalesFollowupRule, cfg: SalesConfig, now: datetim
 # ---------------------------------------------------------------- 2. sweep
 
 
-async def sweep(db, now: datetime) -> int:
-    """Cancel planned follow-ups that can no longer be right, so the owner's list is honest."""
+async def sweep(db, now: datetime, agent_id=None) -> int:
+    """
+    Cancel planned follow-ups that can no longer be right, so the owner's list
+    is honest. For every business, or only `agent_id`'s.
+    """
     n = 0
+    mine = (SalesFollowup.agent_id == agent_id,) if agent_id is not None else ()
     cases = (
         ("rule_disabled", SalesFollowup.rule_id.in_(select(SalesFollowupRule.id).where(
             SalesFollowupRule.enabled.is_(False)))),
@@ -298,7 +359,7 @@ async def sweep(db, now: datetime) -> int:
             SalesConversation.mode == "human"))),
     )
     for code, cond in cases:
-        res = await db.execute(update(SalesFollowup).where(SalesFollowup.status == "scheduled", cond).values(
+        res = await db.execute(update(SalesFollowup).where(SalesFollowup.status == "scheduled", cond, *mine).values(
             status="cancelled", reason_code=code, reason=REASONS[code], finished_at=now, updated_at=now))
         n += res.rowcount or 0
     return n
@@ -378,7 +439,9 @@ async def _dispatch_one(session_factory, fid, token, now: datetime) -> tuple[str
             fu.message_id = await automation.queue(
                 db, conversation=conv, decision=decision, dedupe_key=f"followup:{fu.id}",
                 automation={"kind": "followup", "id": str(fu.id), "rule_id": str(rule.id), "rule": rule.name,
-                            "purpose": "marketing" if marketing else "service"},
+                            "purpose": "marketing" if marketing else "service",
+                            **({"date": "confirmed" if _date_confirmed(lead, rule.date_field) else "requested"}
+                               if rule.trigger == "date_approaching" and lead is not None else {})},
                 campaign_id=lead.current_campaign_id if lead else None, now=now)
             fu.kind = decision.kind
             fu.reason_code, fu.reason = "", ""
@@ -404,54 +467,12 @@ async def evaluate(db, fu: SalesFollowup, rule: SalesFollowupRule | None, conv: 
     """Every check, in the order a person would ask them. The first that fails decides."""
     if rule is None:
         return _no("cancel", "rule_deleted")
-    if not rule.enabled:
-        return _no("cancel", "rule_disabled")
     if fu.attempt > rule.max_attempts:
         return _no("cancel", "attempts_exceeded")
-    if contact.opted_out_at is not None:
-        return _no("cancel", "opted_out")
-    if conv.mode == "human":
-        return _no("cancel", "owner_took_over")
-    if lead is not None and lead.stage_kind == "won":
-        return _no("cancel", "lead_won")
-    if lead is not None and lead.stage_kind == "lost":
-        return _no("cancel", "lead_lost")
-    if lead is not None and rule.stages and lead.stage not in rule.stages:
-        return _no("cancel", "stage_changed")
-    if rule.trigger == "stage_stuck" and lead is not None and not fu.anchor.startswith(f"stage:{lead.stage}:"):
-        return _no("cancel", "stage_changed")
-    if rule.cancel_on_reply and conv.last_inbound_at and conv.last_inbound_at > fu.created_at:
-        return _no("cancel", "customer_replied")
-    if rule.trigger == "no_reply" and conv.last_inbound_at and \
-            fu.anchor != f"in:{conv.last_inbound_at.timestamp():.0f}":
-        return _no("cancel", "customer_replied")
-    if rule.trigger in ("callback_due", "date_approaching") and lead is not None:
-        day = _date_of(lead, rule.date_field)
-        if day is None or fu.anchor != f"date:{rule.date_field}:{day.isoformat()}":
-            return Decision("cancel", "superseded", "The date changed, so a new follow-up replaces this one.")
-        if rule.trigger == "date_approaching" and automation.at_local(day, rule.at_time, automation.zone(cfg)) < now:
-            return _no("skip", "date_passed")
-    campaign = None
-    camp_id = (lead.current_campaign_id or lead.first_campaign_id) if lead else None
-    if camp_id is not None:
-        campaign = await db.get(SalesCampaign, camp_id)
-    if rule.trigger == "offer_expiring" or rule.campaign_ids:
-        ended = _campaign_ended(campaign, now)
-        if ended is None and campaign is not None and campaign.offer_ids:
-            ended = await _offers_ended(db, campaign, now)
-        if ended:
-            return Decision("cancel", "campaign_ended", ended)
-        if rule.trigger == "offer_expiring" and campaign is not None and \
-                fu.anchor != f"campaign:{campaign.id.hex[:12]}:{campaign.ends_at.timestamp():.0f}":
-            return Decision("cancel", "superseded", "The campaign's end date changed, so a new follow-up replaces this.")
     marketing = rule.purpose == "marketing" or await automation.is_marketing_template(db, agent, rule.template_id)
-    if marketing and not consent.can_promote(contact):
-        return _no("skip", "no_marketing_consent")
-    if marketing and conv.promotions_paused_at is not None:
-        return _no("skip", "promotions_paused")
-    simulated = automation._simulated(conv, contact)
-    if not simulated and not own_whatsapp(agent).ready:
-        return _no("skip", "not_connected")
+    stop, campaign = await why_stop(db, fu, rule, conv, contact, lead, agent, cfg, now, marketing=marketing)
+    if stop is not None:
+        return stop
     quiet = automation.quiet_until(now, rule.quiet_start, rule.quiet_end, automation.zone(cfg))
     if quiet is not None:
         return Decision("defer", "quiet_hours", f"Waiting for quiet hours to end ({rule.quiet_end}).",
@@ -461,7 +482,119 @@ async def evaluate(db, fu: SalesFollowup, rule: SalesFollowupRule | None, conv: 
                         defer_until=now + timedelta(hours=4))
     return await automation.content_for(db, agent, cfg, conversation=conv, contact=contact, lead=lead,
                                         campaign=campaign, saved_message_id=rule.saved_message_id,
-                                        template_id=rule.template_id, overrides=None, now=now)
+                                        template_id=rule.template_id, overrides=None, now=now,
+                                        # "You asked us to call you on the 21st" is about a
+                                        # request by its nature; everything else says so.
+                                        mark_requested_dates=rule.trigger != "callback_due")
+
+
+async def why_stop(db, fu: SalesFollowup, rule: SalesFollowupRule, conv: SalesConversation, contact: SalesContact,
+                   lead: SalesLead | None, agent, cfg: SalesConfig, now: datetime, *,
+                   marketing: bool) -> tuple[Decision | None, SalesCampaign | None]:
+    """
+    Is this follow-up still right? (reason it is not, or None; its campaign.)
+
+    Asked twice: when it is due, and again by the worker right before the
+    network call (recheck, below), because anything here can change between.
+    """
+    if not rule.enabled:
+        return _no("cancel", "rule_disabled"), None
+    if not agent.is_active or agent.deleted_at is not None:
+        return _no("skip", "business_inactive"), None
+    if contact.opted_out_at is not None:
+        return _no("cancel", "opted_out"), None
+    if conv.mode == "human":
+        return _no("cancel", "owner_took_over"), None
+    if lead is not None and lead.stage_kind == "won":
+        return _no("cancel", "lead_won"), None
+    if lead is not None and lead.stage_kind == "lost":
+        return _no("cancel", "lead_lost"), None
+    if lead is not None and rule.stages and lead.stage not in rule.stages:
+        return _no("cancel", "stage_changed"), None
+    if rule.trigger == "stage_stuck" and lead is not None and not fu.anchor.startswith(f"stage:{lead.stage}:"):
+        return _no("cancel", "stage_changed"), None
+    if rule.cancel_on_reply and conv.last_inbound_at and conv.last_inbound_at > fu.created_at:
+        return _no("cancel", "customer_replied"), None
+    if rule.trigger == "no_reply" and conv.last_inbound_at and \
+            fu.anchor != f"in:{conv.last_inbound_at.timestamp():.0f}":
+        return _no("cancel", "customer_replied"), None
+    if rule.trigger in DATE_TRIGGERS and lead is not None:
+        stop = _date_problem(fu, rule, lead, cfg, now)
+        if stop is not None:
+            return stop, None
+    campaign = await _campaign_of(db, fu, rule, lead)
+    if rule.trigger == "offer_expiring" or rule.campaign_ids:
+        ended = _campaign_ended(campaign, now)
+        if ended is None and campaign is not None and campaign.offer_ids:
+            ended = await _offers_ended(db, campaign, now)
+        if ended:
+            return Decision("cancel", "campaign_ended", ended), campaign
+        if rule.trigger == "offer_expiring" and campaign is not None and fu.anchor != _campaign_anchor(campaign):
+            return Decision("cancel", "superseded",
+                            "The campaign's end date changed, so a new follow-up replaces this."), campaign
+    if marketing and not consent.can_promote(contact):
+        return _no("skip", "no_marketing_consent"), campaign
+    if marketing and conv.promotions_paused_at is not None:
+        return _no("skip", "promotions_paused"), campaign
+    if not automation._simulated(conv, contact) and not own_whatsapp(agent).ready:
+        return _no("skip", "not_connected"), campaign
+    return None, campaign
+
+
+def _date_problem(fu: SalesFollowup, rule: SalesFollowupRule, lead: SalesLead, cfg: SalesConfig,
+                  now: datetime) -> Decision | None:
+    """The date moved, passed, was never confirmed, or the customer has asked to change it."""
+    day = _date_of(lead, rule.date_field)
+    if day is None or fu.anchor != f"date:{rule.date_field}:{day.isoformat()}":
+        return Decision("cancel", "superseded", "The date changed, so a new follow-up replaces this one.")
+    if rule.trigger == "date_approaching":
+        if automation.at_local(day, rule.at_time, automation.zone(cfg)) < now:
+            return _no("skip", "date_passed")
+        if rule.confirmed_date_only and not _date_confirmed(lead, rule.date_field):
+            return _no("skip", "date_not_confirmed")
+    if _date_in_question(lead, rule.date_field):
+        # Karthik's visit is confirmed for Saturday and he has just asked for
+        # Sunday. Reminding him about Saturday is wrong; so is dropping it.
+        if now > automation.at_local(day, rule.at_time, automation.zone(cfg)) + QUESTION_LIMIT:
+            return _no("skip", "date_in_question")
+        return Decision("defer", "date_in_question", REASONS["date_in_question"],
+                        defer_until=now + IN_QUESTION_RETRY)
+    return None
+
+
+async def recheck(db, followup_id, conv: SalesConversation, contact: SalesContact, agent, cfg: SalesConfig,
+                  now: datetime, *, marketing: bool) -> tuple[Decision | None, tuple[str, str]]:
+    """The worker's last look: (why not to send, or None; this rule's quiet hours)."""
+    fallback = (cfg.automation.quiet_start, cfg.automation.quiet_end)
+    fu = await db.get(SalesFollowup, followup_id)
+    rule = await db.get(SalesFollowupRule, fu.rule_id) if fu is not None else None
+    if fu is None or rule is None:
+        return _no("cancel", "rule_deleted"), fallback
+    lead = await db.get(SalesLead, fu.lead_id) if fu.lead_id else None
+    # The template's category as it is NOW: Meta may have moved it to
+    # MARKETING since, and then the customer's consent is needed.
+    marketing = marketing or rule.purpose == "marketing" or (
+        fu.kind == "template" and await automation.is_marketing_template(db, agent, rule.template_id))
+    stop, _ = await why_stop(db, fu, rule, conv, contact, lead, agent, cfg, now, marketing=marketing)
+    return stop, (rule.quiet_start, rule.quiet_end)
+
+
+def _campaign_anchor(c: SalesCampaign) -> str:
+    return f"campaign:{c.id.hex[:12]}:{c.ends_at.timestamp():.0f}"
+
+
+async def _campaign_of(db, fu: SalesFollowup, rule: SalesFollowupRule, lead: SalesLead | None) -> SalesCampaign | None:
+    """
+    The campaign this follow-up is about. A lead can have come through two:
+    the one the rule names wins, then the one the follow-up was planned for,
+    then the latest.
+    """
+    ids = [i for i in dict.fromkeys((lead.current_campaign_id, lead.first_campaign_id) if lead else ()) if i]
+    if rule.campaign_ids:
+        ids = [i for i in ids if str(i) in {str(c) for c in rule.campaign_ids}]
+    if rule.trigger == "offer_expiring":
+        ids.sort(key=lambda i: not fu.anchor.startswith(f"campaign:{i.hex[:12]}:"))
+    return await db.get(SalesCampaign, ids[0]) if ids else None
 
 
 def _campaign_ended(campaign: SalesCampaign | None, now: datetime) -> str | None:

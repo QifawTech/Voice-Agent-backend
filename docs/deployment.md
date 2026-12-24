@@ -39,6 +39,8 @@ admin console), plus the infrastructure they depend on.
 |-----------|---------|--------|
 | REST API | `uvicorn app.main:app` | horizontally (stateless; sessions in Redis) |
 | Voice worker | `python -m app.livekit_agent start` | horizontally (LiveKit load-balances jobs) |
+| Scheduler | `python -m app.scheduler` | **exactly one.** Two would send every reminder and follow-up twice. Never start it inside the API (the API runs 2 workers). |
+| Sales worker | `python -m app.sales_worker` | horizontally. A per-chat lock in Redis keeps two workers off the same chat. |
 | Frontend | static files from `dist/` | via CDN / nginx |
 
 ### Backing services
@@ -226,6 +228,24 @@ docker compose -f docker-compose.prod.yml run --rm api python create_super_admin
   ```
 - Roll back one step: `alembic downgrade -1`.
 - Run migrations as a single job, not from every API worker, to avoid races.
+  In Docker this is the `migrate` service; the API, scheduler and sales worker
+  wait for it.
+- **Back up first.** `pg_dump -Fc` before every migration on a database with
+  real data. A downgrade that drops a column also drops what was in it.
+- **Current head:** `c3a7e1f9b2d4` (Sales Phase 6). The sales chain, oldest
+  first: `d8f1a3c5e7b9` (foundation) → `e4b9d1f6a2c8` (catalogue) →
+  `f1c7a9e3b5d2` (campaigns) → `a7d3e9c1f4b8` (leads) → `b8e4f2a6c9d1`
+  (templates, follow-ups, broadcasts) → `c3a7e1f9b2d4`. The revision before
+  all sales work is `b7d2e5a9c4f1`.
+- **Rolling back code and schema together.** Each image is also tagged with its
+  git commit (`:<sha>`). To go back: stop the sales worker and scheduler,
+  `alembic downgrade <revision the old code expects>`, start the old image tag.
+  Rolling back only the code while the new columns stay is also safe for
+  Phase 6: every column it adds is nullable or has a default.
+- **Rehearsed** (22 Dec 2026, isolated test database): head → `b7d2e5a9c4f1` →
+  head left an identical schema (41 tables, 151 indexes, 155 constraints).
+  One step down and up on a database seeded with 372 rows kept every row and
+  value outside the dropped columns.
 
 ---
 
@@ -342,6 +362,11 @@ server {
         try_files $uri $uri/ /index.html;   # SPA fallback
     }
 
+    # nginx refuses requests over 1 MB unless told otherwise, which stops
+    # every phone photo and PDF uploaded for the Sales Assistant. The app has
+    # its own limits (25 MB; 4 MB for the WhatsApp webhook).
+    client_max_body_size 25m;
+
     # REST API
     location /api/ {
         proxy_pass http://127.0.0.1:8001;
@@ -378,6 +403,16 @@ set `CORS_ORIGINS` to the frontend origin and `VITE_API_URL` to the API origin.
   systemd.
 - **Worker health:** watch that `voice-agent-worker` stays `active`; a crashed
   worker means no new voice calls are answered even while the API is up.
+- **Scheduler and sales worker:** `/health` also returns `scheduler` and
+  `sales_worker`, read from heartbeat keys in Redis. They are reported but never
+  turn `status` to `degraded`, because restarting the API would not fix them.
+  Alert on them separately: a stale scheduler means no reminders or
+  follow-ups go out; no live sales worker means WhatsApp customers get no
+  answer.
+- **Before the first deploy, and after changing `.env`:**
+  `python scripts/production_check.py --env-file .env.prod` (add `--connect`
+  on the server). It refuses default keys, `DEBUG=true`, local file storage in
+  production and similar mistakes, and never prints a secret.
 
 ---
 
@@ -398,7 +433,9 @@ set `CORS_ORIGINS` to the frontend origin and `VITE_API_URL` to the API origin.
 - [ ] `SECRET_KEY` and 32-byte `ENCRYPTION_KEY` set and backed up
 - [ ] `CORS_ORIGINS` includes the real frontend origin (if cross-origin)
 - [ ] Managed Postgres + Redis reachable; `DATABASE_URL` / `REDIS_URL` set
-- [ ] `alembic upgrade head` run
+- [ ] `python scripts/production_check.py --env-file .env.prod` shows no FAIL
+- [ ] Database backed up, then `alembic upgrade head` run
+- [ ] Exactly one scheduler running; sales worker(s) running; both shown as alive in `/health`
 - [ ] Super-admin created (first environment only)
 - [ ] API service up and `/health` green
 - [ ] LiveKit worker service up; LiveKit server reachable; UDP media ports open

@@ -119,7 +119,9 @@ services:
     ports:
       - "127.0.0.1:8000:8000"   # nginx on the host terminates TLS and proxies in
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      # Python, not curl: python:3.11-slim has no curl, so that check could
+      # never pass and the API was always shown as unhealthy.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=4)"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -225,6 +227,33 @@ services:
     # as a heartbeat in Redis which /health reports. A process that is running
     # but whose jobs have stopped would pass any healthcheck this service could
     # declare about itself.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ---------- the WhatsApp sales worker ----------
+  #
+  # Answers sales customers. The webhook (in `api`) only stores a message and
+  # thanks Meta; without this service every customer is met with silence.
+  #
+  # Safe to run more than one: --scale sales-worker=2.
+  # Follow-ups and broadcasts are PLANNED by the scheduler above and SENT
+  # through the same rules, so both services are needed.
+  sales-worker:
+    <<: *app-base
+    command: ["python", "-m", "app.sales_worker"]
+    init: true                 # stop signals reach Python
+    stop_grace_period: 60s     # finish the chat in hand, then leave
+    healthcheck:               # this worker's own heartbeat in Redis
+      test: ["CMD", "python", "-m", "app.sales_worker", "--check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     depends_on:
       postgres:
         condition: service_healthy

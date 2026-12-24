@@ -66,6 +66,24 @@ def _utc(ts) -> datetime | None:
         return None
 
 
+def storable(value):
+    """
+    The same data without what Postgres cannot hold.
+
+    The problem: Postgres text cannot contain a NUL character or half of an
+    emoji. One such message made the save fail, the webhook answered 503, and
+    Meta would have sent the same delivery again and again for hours, holding
+    up every other message in it.
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "").encode("utf-8", "ignore").decode("utf-8")
+    if isinstance(value, dict):
+        return {storable(k): storable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [storable(v) for v in value]
+    return value
+
+
 def parse_message(message: dict) -> tuple[str, str | None, dict]:
     """
     One Meta message reduced to (kind, text, payload). Never raises.
@@ -175,16 +193,21 @@ async def ingest_change(
     """
     now = now or datetime.now(timezone.utc)
     result = IngestResult()
+    value = storable(value) if isinstance(value, dict) else {}
     names = {
-        str(c.get("wa_id")): (c.get("profile") or {}).get("name")
+        str(c.get("wa_id")): (str((c.get("profile") or {}).get("name") or "")[:255] or None)
         for c in value.get("contacts") or []
-        if c.get("wa_id")
+        if isinstance(c, dict) and c.get("wa_id")
     }
 
     for message in value.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
         wa_id = "".join(ch for ch in str(message.get("from") or "") if ch.isalnum() or ch == "-")
         message_id = message.get("id")
-        if not wa_id or not message_id:
+        # Too long to be a real WhatsApp number or id: the columns hold 32 and
+        # 160, and a value that cannot be saved must not cause endless retries.
+        if not wa_id or not message_id or len(wa_id) > 32 or len(str(message_id)) > 160:
             logger.warning("sales_message_without_sender_or_id")
             continue
         if simulated != wa_id.startswith("sim-"):
@@ -315,4 +338,14 @@ async def apply_status(db: AsyncSession, *, agent_id, status: dict, now: datetim
         if new == OUT_READ:
             row.read_at = at
     row.updated_at = now
+    automation_ref = (row.payload or {}).get("automation")
+    if automation_ref:
+        # A follow-up or broadcast message: its own row must tell the same
+        # story ("sent" that WhatsApp later could not deliver, or "uncertain"
+        # that turns out to have arrived).
+        from app.services.sales import automation
+
+        await db.flush()
+        await automation.sync_from_message(db, automation_ref, row.id, row.status, now, code=row.error_code,
+                                           reason=row.error)
     return True

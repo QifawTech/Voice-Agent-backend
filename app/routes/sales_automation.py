@@ -14,7 +14,7 @@ worker sends them, after checking each one again.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID
 
@@ -95,7 +95,9 @@ def _template_view(row, mapping: SalesTemplate | None) -> dict:
         "name": row.name, "language": row.language, "status": row.status, "category": row.category,
         "rejected_reason": row.rejected_reason, "synced_at": row.synced_at,
         "header_format": parsed.header_format, "header_text": parsed.header_text, "body": parsed.body,
-        "footer": parsed.footer, "buttons": parsed.buttons, "slots": [_slot_view(s) for s in parsed.slots],
+        "footer": parsed.footer,
+        "buttons": [{**b, "default_action": templates.default_action(b["text"])["type"]} if b["type"] == "QUICK_REPLY"
+                    else b for b in parsed.buttons], "slots": [_slot_view(s) for s in parsed.slots],
         "example_text": templates.example_view(parsed),
         "mapping": None if mapping is None else {
             "id": str(mapping.id), "variables": mapping.variables or {}, "button_actions": mapping.button_actions or {},
@@ -408,6 +410,7 @@ class RuleIn(BaseModel):
     template_id: str | None = None
     max_attempts: int = 1
     cancel_on_reply: bool | None = None
+    confirmed_date_only: bool = True
     quiet_start: str = ""
     quiet_end: str = ""
 
@@ -419,7 +422,8 @@ def _rule_view(r: SalesFollowupRule, counts: dict | None = None) -> dict:
             "campaign_ids": r.campaign_ids or [], "purpose": r.purpose,
             "saved_message_id": str(r.saved_message_id) if r.saved_message_id else None,
             "template_id": str(r.template_id) if r.template_id else None, "max_attempts": r.max_attempts,
-            "cancel_on_reply": r.cancel_on_reply, "quiet_start": r.quiet_start, "quiet_end": r.quiet_end,
+            "cancel_on_reply": r.cancel_on_reply, "confirmed_date_only": r.confirmed_date_only,
+            "active_since": r.active_since, "quiet_start": r.quiet_start, "quiet_end": r.quiet_end,
             "created_at": r.created_at, "updated_at": r.updated_at, "counts": counts or {}}
 
 
@@ -443,7 +447,7 @@ async def _clean_rule(db, agent, cfg, body: RuleIn) -> dict:
 
 def _apply_rule(rule: SalesFollowupRule, clean: dict) -> None:
     for k in ("name", "enabled", "trigger", "delay_minutes", "date_field", "at_time", "stages", "campaign_ids",
-              "purpose", "max_attempts", "cancel_on_reply", "quiet_start", "quiet_end"):
+              "purpose", "max_attempts", "cancel_on_reply", "confirmed_date_only", "quiet_start", "quiet_end"):
         setattr(rule, k, clean[k])
     rule.saved_message_id = uuid.UUID(clean["saved_message_id"]) if clean["saved_message_id"] else None
     rule.template_id = uuid.UUID(clean["template_id"]) if clean["template_id"] else None
@@ -472,6 +476,7 @@ async def create_rule(agent_id: UUID, body: RuleIn, current_user: AdminUser = De
     clean = await _clean_rule(db, agent, cfg, body)
     rule = SalesFollowupRule(agent_id=agent.id)
     _apply_rule(rule, clean)
+    followups.set_active_since(rule, None, _now())
     db.add(rule)
     await db.commit()
     await db.refresh(rule)
@@ -493,10 +498,13 @@ async def update_rule(agent_id: UUID, rule_id: UUID, body: RuleIn,
     cfg = await _cfg(db, agent.id)
     rule = await _rule(db, agent.id, rule_id)
     clean = await _clean_rule(db, agent, cfg, body)
+    before = followups.timing_of(rule)
     _apply_rule(rule, clean)
     rule.updated_at = _now()
+    followups.set_active_since(rule, before, rule.updated_at)
     if not rule.enabled:
-        await followups.sweep(db, _now())
+        await db.flush()
+        await followups.sweep(db, rule.updated_at, agent_id=agent.id)
     await db.commit()
     await db.refresh(rule)
     return _rule_view(rule)
@@ -534,14 +542,14 @@ async def list_followups(agent_id: UUID, status: str | None = None, rule_id: UUI
         q = q.where(SalesFollowup.conversation_id == conversation_id)
     if data != "all":
         q = q.where(SalesFollowup.contact_id.in_(scope_mod.contacts(agent.id, data)))
-    order = SalesFollowup.due_at if status == "scheduled" else SalesFollowup.updated_at.desc()
+    order = SalesFollowup.due_at if status in ("scheduled", "scheduled,claimed") else SalesFollowup.updated_at.desc()
     rows = (await db.execute(q.order_by(order).limit(max(1, min(limit, 500))))).all()
     return {"followups": [{
         "id": str(f.id), "rule_id": str(f.rule_id), "rule": rname, "conversation_id": str(f.conversation_id),
         "lead_id": str(f.lead_id) if f.lead_id else None, "customer": pname or "Customer",
         "test_chat": wa.startswith("sim-"), "attempt": f.attempt, "due_at": f.due_at, "status": f.status,
         "kind": f.kind, "reason_code": f.reason_code, "reason": f.reason, "sent_at": f.sent_at,
-        "replied_at": f.replied_at, "finished_at": f.finished_at, "created_at": f.created_at,
+        "replied_at": f.replied_at, "reply_match": f.reply_match, "finished_at": f.finished_at, "created_at": f.created_at,
         "message_id": str(f.message_id) if f.message_id else None,
     } for f, rname, pname, wa in rows]}
 
@@ -556,9 +564,12 @@ async def cancel_followup(agent_id: UUID, followup_id: UUID, current_user: Admin
         raise HTTPException(status_code=404, detail="No such follow-up for this business.")
     if f.status not in ("scheduled", "claimed"):
         raise HTTPException(status_code=409, detail=f"This follow-up is already {f.status}.")
-    n = await automation.cancel_followups(db, code="owner_cancelled", now=_now(), conversation_id=f.conversation_id,
+    # Only this one. The chat's other follow-ups are separate decisions.
+    n = await automation.cancel_followups(db, code="owner_cancelled", now=_now(), followup_id=f.id,
                                           reason=f"Cancelled by {_name(current_user)}.")
     await db.commit()
+    if not n:
+        raise HTTPException(status_code=409, detail="It is being sent right now, so it cannot be cancelled.")
     return {"cancelled": n}
 
 
@@ -581,13 +592,21 @@ async def _broadcast(db, agent_id, broadcast_id) -> SalesBroadcast:
     return b
 
 
+async def _locked_broadcast(db, agent_id, broadcast_id) -> SalesBroadcast:
+    b = await broadcasts.for_update(db, broadcast_id, agent_id)
+    if b is None:
+        raise HTTPException(status_code=404, detail="No such broadcast for this business.")
+    return b
+
+
 async def _broadcast_view(db, b: SalesBroadcast, *, with_stats: bool = True) -> dict:
     mapping = await db.get(SalesTemplate, b.template_id) if b.template_id else None
     out = {"id": str(b.id), "name": b.name, "status": b.status, "template_id": str(b.template_id) if b.template_id else None,
            "template": f"{mapping.name} ({mapping.language})" if mapping else None, "audience": b.audience or {},
            "variables": b.variables or {}, "per_minute": b.per_minute, "scheduled_at": b.scheduled_at,
            "confirmed_by": b.confirmed_by_name, "confirmed_at": b.confirmed_at,
-           "confirmed_recipients": b.confirmed_recipients, "started_at": b.started_at,
+           "confirmed_recipients": b.confirmed_recipients, "confirmed": b.confirmed_snapshot,
+           "started_at": b.started_at,
            "completed_at": b.completed_at, "cancelled_at": b.cancelled_at, "created_at": b.created_at}
     if with_stats:
         out["stats"] = await broadcasts.stats(db, b)
@@ -644,11 +663,12 @@ async def update_broadcast(agent_id: UUID, broadcast_id: UUID, body: BroadcastIn
                            current_user: AdminUser = Depends(require_role(*MANAGERS)), db: AsyncSession = Depends(get_db)):
     agent = await _require_sales_agent(agent_id, current_user, db)
     cfg = await _cfg(db, agent.id)
-    b = await _broadcast(db, agent.id, broadcast_id)
+    b = await _locked_broadcast(db, agent.id, broadcast_id)
     if b.status != "draft":
         raise HTTPException(status_code=409, detail=f"Only a draft can be changed; this one is {b.status}.")
     b.audience = await _clean_broadcast(db, agent, cfg, body)
     b.name, b.template_id, b.variables, b.per_minute = body.name.strip(), body.template_id, body.variables, body.per_minute
+    b.preview = None  # whatever was shown before is not this broadcast any more
     b.updated_at = _now()
     await db.commit()
     return await _broadcast_view(db, b)
@@ -670,7 +690,8 @@ async def get_broadcast(agent_id: UUID, broadcast_id: UUID, current_user: AdminU
     view["recipients"] = [{
         "id": str(r.id), "customer": name or "Customer", "test_chat": wa.startswith("sim-"),
         "conversation_id": str(r.conversation_id) if r.conversation_id else None, "status": r.status,
-        "message_status": ms, "delivered_at": d, "read_at": rd, "replied_at": r.replied_at, "sent_at": r.sent_at,
+        "message_status": ms, "delivered_at": d, "read_at": rd, "replied_at": r.replied_at,
+        "reply_match": r.reply_match, "unsubscribed_at": r.unsubscribed_at, "sent_at": r.sent_at,
         "reason_code": r.reason_code, "reason": r.reason or (err or ""),
     } for r, name, wa, ms, d, rd, err in rows]
     return view
@@ -679,23 +700,28 @@ async def get_broadcast(agent_id: UUID, broadcast_id: UUID, current_user: AdminU
 @router.post("/broadcasts/{broadcast_id}/preview")
 async def preview_broadcast(agent_id: UUID, broadcast_id: UUID, current_user: AdminUser = Depends(get_current_user),
                             db: AsyncSession = Depends(get_db)):
-    """Who gets it, who does not and why, and what each of the first few will read."""
+    """
+    Who gets it, who does not and why, and what each of the first few will
+    read. `preview_token` names exactly this list and content: the
+    confirmation must send it back.
+    """
     agent = await _require_sales_agent(agent_id, current_user, db)
     cfg = await _cfg(db, agent.id)
-    b = await _broadcast(db, agent.id, broadcast_id)
-    template_problem = None
+    b = await _locked_broadcast(db, agent.id, broadcast_id)
     try:
-        await broadcasts.template_check(db, agent, b)
+        people, token, problem = await broadcasts.preview(db, agent, cfg, b, _now())
     except broadcasts.BroadcastError as exc:
-        template_problem = {"code": exc.code, "message": str(exc)}
-    people, matched = await broadcasts.audience(db, agent, cfg, b, _now(), with_text=20)
+        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from None
+    template_problem = {"code": problem.code, "message": str(problem)} if problem else None
+    matched = len(people)
     eligible = [p for p in people if p.eligible]
     excluded: dict[str, int] = {}
     for p in people:
         if not p.eligible:
             excluded[p.code] = excluded.get(p.code, 0) + 1
+    await db.commit()
     return {
-        "matched": matched, "eligible": len(eligible), "template_problem": template_problem,
+        "preview_token": token, "matched": matched, "eligible": len(eligible), "template_problem": template_problem,
         "excluded": [{"code": k, "reason": broadcasts.reason_words(k), "count": v}
                      for k, v in sorted(excluded.items(), key=lambda kv: -kv[1])],
         "recipients": [{"contact_id": str(p.contact.id), "customer": p.contact.profile_name or "Customer",
@@ -712,6 +738,8 @@ async def preview_broadcast(agent_id: UUID, broadcast_id: UUID, current_user: Ad
 
 class ScheduleIn(BaseModel):
     confirm: bool
+    # From the preview the owner is looking at: exactly these people, this content.
+    preview_token: str = Field(min_length=1, max_length=64)
     expected_recipients: int = Field(ge=0)
     send_at: datetime | None = None
 
@@ -721,36 +749,37 @@ async def schedule_broadcast(agent_id: UUID, broadcast_id: UUID, body: ScheduleI
                              current_user: AdminUser = Depends(require_role(*MANAGERS)),
                              db: AsyncSession = Depends(get_db)):
     """
-    The owner's explicit go-ahead. `confirm` must be true, and
-    `expected_recipients` must be the number the owner was shown: if the
-    audience changed since, nothing is scheduled and they see the new number.
+    The owner's explicit go-ahead for one exact preview. `confirm` must be
+    true, `preview_token` must be the latest preview's, and
+    `expected_recipients` the number it showed. Customers who qualified since
+    are never added; ones who no longer qualify are skipped, with the reason.
     """
     agent = await _require_sales_agent(agent_id, current_user, db)
     if not body.confirm:
         raise HTTPException(status_code=422, detail="Tick the confirmation first.")
     cfg = await _cfg(db, agent.id)
-    b = await _broadcast(db, agent.id, broadcast_id)
+    b = await _locked_broadcast(db, agent.id, broadcast_id)
     now = _now()
     send_at = body.send_at
     if send_at is not None and send_at.tzinfo is None:
         raise HTTPException(status_code=422, detail="Give the time with its time zone.")
     try:
-        n = await broadcasts.schedule(db, agent, cfg, b, expected=body.expected_recipients, send_at=send_at,
-                                      user_id=await _real_user_id(db, current_user), user_name=_name(current_user),
-                                      now=now)
+        n = await broadcasts.schedule(db, agent, cfg, b, token=body.preview_token, expected=body.expected_recipients,
+                                      send_at=send_at, user_id=await _real_user_id(db, current_user),
+                                      user_name=_name(current_user), now=now)
     except broadcasts.BroadcastError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from None
     await db.commit()
-    logger.info("sales_broadcast_scheduled", agent_id=str(agent.id), broadcast_id=str(b.id), recipients=n,
-                at=b.scheduled_at.isoformat())
-    return await _broadcast_view(db, b)
+    logger.info("sales_broadcast_scheduled", agent_id=str(agent.id), broadcast_id=str(b.id), at=b.scheduled_at.isoformat(),
+                **n)
+    return {**await _broadcast_view(db, b), "scheduled_now": n["scheduled"], "skipped_now": n["skipped"]}
 
 
 @router.post("/broadcasts/{broadcast_id}/cancel")
 async def cancel_broadcast(agent_id: UUID, broadcast_id: UUID,
                            current_user: AdminUser = Depends(require_role(*MANAGERS)), db: AsyncSession = Depends(get_db)):
     agent = await _require_sales_agent(agent_id, current_user, db)
-    b = await _broadcast(db, agent.id, broadcast_id)
+    b = await _locked_broadcast(db, agent.id, broadcast_id)
     try:
         n = await broadcasts.cancel(db, b, _now())
     except broadcasts.BroadcastError as exc:
@@ -800,9 +829,11 @@ async def conversation_automation(agent_id: UUID, conversation_id: UUID,
         "window_closes_at": (conv.last_inbound_at + SERVICE_WINDOW) if conv.last_inbound_at else None,
         "promotions_paused_at": conv.promotions_paused_at,
         "followups": [{"id": str(f.id), "rule": name, "status": f.status, "due_at": f.due_at, "attempt": f.attempt,
-                       "reason": f.reason, "sent_at": f.sent_at, "replied_at": f.replied_at} for f, name in fus],
+                       "reason": f.reason, "sent_at": f.sent_at, "replied_at": f.replied_at,
+                       "reply_match": f.reply_match} for f, name in fus],
         "broadcasts": [{"id": str(r.broadcast_id), "name": name, "status": r.status, "sent_at": r.sent_at,
-                        "replied_at": r.replied_at, "reason": r.reason} for r, name in recs],
+                        "replied_at": r.replied_at, "reply_match": r.reply_match,
+                        "reason": r.reason} for r, name in recs],
         "templates": usable,
     }
 
@@ -828,15 +859,19 @@ async def resume_promotions(agent_id: UUID, conversation_id: UUID,
 AUTOMATION_DEFINITIONS = {
     "followups_scheduled": "Follow-ups planned and not yet due or sent, right now.",
     "followups_sent": "Follow-ups WhatsApp accepted in the period.",
-    "followups_replied": "Of those, follow-ups the customer answered within 7 days.",
+    "followups_replied": "Of those, follow-ups a customer's reply was credited to. One reply counts for one message "
+                         "only. Exact: the customer answered that very message (WhatsApp tells us). Inferred: it was "
+                         "the last thing we had sent, within 7 days.",
     "followups_stopped": "Follow-ups cancelled or skipped in the period, each with its reason (customer replied, "
                          "STOP, takeover, no consent...).",
     "followups_failed": "Follow-ups WhatsApp refused, or whose delivery is uncertain, in the period.",
     "broadcasts_sent": "Broadcast messages WhatsApp accepted in the period.",
     "broadcasts_delivered": "Of those, ones WhatsApp reported as delivered to the phone.",
     "broadcasts_read": "Of those, ones the customer opened (only counted when their read receipts are on).",
-    "broadcasts_replied": "Of those, ones the customer answered within 7 days.",
-    "broadcasts_unsubscribed": "Customers who said STOP or stopped promotions within 7 days of a broadcast.",
+    "broadcasts_replied": "Of those, ones a customer's reply was credited to. Counted like follow-up replies: one "
+                          "reply, one message; exact and inferred are shown apart.",
+    "broadcasts_unsubscribed": "Customers who said STOP or stopped promotions within 7 days of a broadcast. Counted "
+                               "once, against the broadcast they answered or the latest one they got.",
 }
 
 
@@ -849,39 +884,36 @@ async def automation_metrics(db, agent_id, since: datetime, until: datetime, sco
     by = dict((await db.execute(select(F.status, func.count()).where(*in_period).group_by(F.status))).all())
     sent = (await db.execute(select(func.count()).select_from(F).where(
         F.agent_id == agent_id, F.contact_id.in_(who), F.sent_at >= since, F.sent_at < until))).scalar_one()
-    replied = (await db.execute(select(func.count()).select_from(F).where(
+    matched = {k: n for k, n in (await db.execute(select(F.reply_match, func.count()).where(
         F.agent_id == agent_id, F.contact_id.in_(who), F.sent_at >= since, F.sent_at < until,
-        F.replied_at.is_not(None)))).scalar_one()
+        F.replied_at.is_not(None)).group_by(F.reply_match))).all()}
+    replied, exact = sum(matched.values()), matched.get("exact", 0)
     reasons = dict((await db.execute(select(F.reason_code, func.count()).where(
         *in_period, F.status.in_(("cancelled", "skipped"))).group_by(F.reason_code))).all())
     rq = (R.agent_id == agent_id, R.contact_id.in_(who), R.sent_at >= since, R.sent_at < until)
     b_sent = (await db.execute(select(func.count()).select_from(R).where(*rq))).scalar_one()
     b_rows = (await db.execute(select(SalesMessage.status, SalesMessage.delivered_at, SalesMessage.read_at,
-                                      R.replied_at, R.contact_id, R.sent_at)
+                                      R.replied_at, R.reply_match, R.unsubscribed_at)
                                .join(SalesMessage, SalesMessage.id == R.message_id).where(*rq))).all()
     delivered = sum(1 for s, d, _, _, _, _ in b_rows if d is not None or s in ("delivered", "read"))
     read = sum(1 for s, _, rd, _, _, _ in b_rows if rd is not None or s == "read")
     b_replied = sum(1 for r in b_rows if r[3] is not None)
-    from app.models.sales_automation import SalesConsentEvent
-
-    sent_at = {r[4]: r[5] for r in b_rows}
-    unsub = 0
-    if sent_at:
-        evs = (await db.execute(select(SalesConsentEvent.contact_id, SalesConsentEvent.at).where(
-            SalesConsentEvent.contact_id.in_(list(sent_at)), SalesConsentEvent.status == "revoked"))).all()
-        unsub = len({c for c, at in evs if sent_at[c] <= at <= sent_at[c] + timedelta(days=7)})
+    b_exact = sum(1 for r in b_rows if r[3] is not None and r[4] == "exact")
+    unsub = sum(1 for r in b_rows if r[5] is not None)
     b_count = (await db.execute(select(func.count()).select_from(SalesBroadcast).where(
         SalesBroadcast.agent_id == agent_id, SalesBroadcast.started_at >= since,
         SalesBroadcast.started_at < until))).scalar_one()
     return {
         "followups": {"scheduled_now": scheduled, "sent": sent, "replied": replied,
+                      "replied_exact": exact, "replied_inferred": replied - exact,
                       "reply_rate": round(replied / sent, 4) if sent else None,
                       "cancelled": by.get("cancelled", 0), "skipped": by.get("skipped", 0),
                       "failed": by.get("failed", 0) + by.get("uncertain", 0),
                       "stopped_reasons": [{"code": k, "reason": automation.REASONS.get(k, k), "count": v}
                                           for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])]},
         "broadcasts": {"started": b_count, "sent": b_sent, "delivered": delivered, "read": read,
-                       "replied": b_replied, "unsubscribed": unsub,
+                       "replied": b_replied, "replied_exact": b_exact, "replied_inferred": b_replied - b_exact,
+                       "unsubscribed": unsub,
                        "reply_rate": round(b_replied / b_sent, 4) if b_sent else None},
         "definitions": AUTOMATION_DEFINITIONS,
     }

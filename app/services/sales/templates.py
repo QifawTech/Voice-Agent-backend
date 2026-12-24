@@ -28,6 +28,8 @@ in advance. The two are kept apart in the database and on screen.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -316,7 +318,12 @@ def validate_mapping(parsed: Parsed, variables: dict, button_actions: dict, cfg:
         a = dict(action or {})
         if a.get("type") not in allowed:
             raise TemplateError("bad_action", f"Choose what the “{quick[str(idx)]['text']}” button does.")
+        if reads_as_leaving(quick[str(idx)]["text"]) and a["type"] not in LEAVING_ACTIONS:
+            raise TemplateError("bad_action", f"The “{quick[str(idx)]['text']}” button must stop promotions or stop "
+                                              "all messages: that is what it tells the customer.")
         actions[str(idx)] = {k: v for k, v in a.items() if k in ("type", "saved_message_id", "instructions", "text")}
+    for idx, b in quick.items():
+        actions.setdefault(idx, default_action(b["text"]))
     return {"variables": clean, "button_actions": actions}
 
 
@@ -336,6 +343,12 @@ class Context:
     contact: SalesContact | None = None
     lead: SalesLead | None = None
     campaign: SalesCampaign | None = None
+    # Normally a date nobody has confirmed is written "2026-12-21 (requested,
+    # not yet confirmed)". Off only for "you asked us to call on ...".
+    mark_requested_dates: bool = True
+
+
+REQUESTED = " (requested, not yet confirmed)"
 
 
 def _stage_label(cfg: SalesConfig, stage: str | None) -> str:
@@ -364,6 +377,11 @@ def source_value(source: str, ctx: Context) -> str:
             return "yes" if v else "no"
         if isinstance(v, list):
             return ", ".join(str(x) for x in v)
+        if ctx.mark_requested_dates and entry.get("source") != "owner" and \
+                any(f.key == source[5:] and f.type == "date" for f in cfg.lead_fields):
+            # "Your visit is on Saturday" must not tell Karthik his visit is
+            # agreed when he only asked for it.
+            return f"{v}{REQUESTED}"
         return str(v)
     if source == "campaign.name":
         return camp.name if camp else ""
@@ -465,6 +483,43 @@ def _text_param(slot: Slot, values: dict, named: bool) -> dict:
     return p
 
 
+def _without_examples(part):
+    """
+    The template minus Meta's sample values. Customers never see them, and for
+    a picture the sample is a temporary link that is different after every
+    sync: counting it would make an untouched template look changed.
+    """
+    if isinstance(part, dict):
+        return {k: _without_examples(v) for k, v in part.items() if k != "example"}
+    if isinstance(part, list):
+        return [_without_examples(v) for v in part]
+    return part
+
+
+def fingerprint(row: WhatsAppTemplateStatus, mapping: SalesTemplate, cfg: SalesConfig,
+                overrides: dict | None = None) -> str:
+    """
+    A short code for exactly what this template says and does right now:
+    Meta's wording, category and buttons, what fills each blank, what each
+    button does, and the business details it prints. If any of them changes,
+    the code changes. Values about one customer (their name, stage, campaign)
+    are not in it: they are filled in fresh for each person.
+    """
+    variables = {**(mapping.variables or {}), **(overrides or {})}
+    business = {s: source_value(s, Context(cfg=cfg)) for s in
+                sorted({str((v or {}).get("source") or "") for v in variables.values()}) if s.startswith("business.")}
+    what = [row.name, row.language, (row.category or "").upper(), row.parameter_format or "positional",
+            _without_examples(row.components or [row.body, row.buttons]), row.meta_template_id, variables, mapping.button_actions or {},
+            business]
+    return hashlib.sha256(json.dumps(what, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def uses_campaign(mapping: SalesTemplate, overrides: dict | None = None) -> bool:
+    """Whether the text prints the customer's campaign (its name or end date)."""
+    return any(str((v or {}).get("source") or "").startswith("campaign.")
+               for v in {**(mapping.variables or {}), **(overrides or {})}.values())
+
+
 # ---------------------------------------------------------------- buttons coming back
 
 
@@ -488,6 +543,30 @@ class TemplateButton:
     template_name: str
 
 
+# "Stop by the shop" is an invitation, so "stop" alone is not enough.
+_LEAVING = re.compile(r"\b(stop (all|the|these|this|sending|receiving|getting|promo\w*|offers?|marketing|messag\w*|updates?)"
+                      r"|unsubscribe|opt[ -]?out|no (more )?(offers|promotions|messages))\b", re.IGNORECASE)
+LEAVING_ACTIONS = ("stop_promotions", "opt_out")
+
+
+def reads_as_leaving(title: str | None) -> bool:
+    """Whether a button's own words promise to stop messages ("Stop promotions")."""
+    from app.services.sales.decision import is_stop
+
+    return bool(_LEAVING.search(title or "")) or is_stop(title)
+
+
+def default_action(title: str | None) -> dict:
+    """
+    What a button does when the owner chose nothing.
+
+    A customer who taps "Stop promotions" has been promised that they stop.
+    If the owner never looked at that setting, the assistant used to answer
+    the tap with a chat reply and the offers kept coming.
+    """
+    return {"type": "stop_promotions" if reads_as_leaving(title) else "ask_ai"}
+
+
 async def find_button(db, agent_id, payload: str | None, title: str | None) -> TemplateButton | None:
     """The template button a customer tapped, in THIS business's templates only."""
     found = parse_button_payload(payload)
@@ -498,7 +577,7 @@ async def find_button(db, agent_id, payload: str | None, title: str | None) -> T
                                                             SalesTemplate.agent_id == agent_id))).scalar_one_or_none()
     if mapping is None:
         return None
-    action = (mapping.button_actions or {}).get(str(index)) or {"type": "ask_ai"}
+    action = (mapping.button_actions or {}).get(str(index)) or default_action(title)
     return TemplateButton(payload or "", title or f"button {index + 1}", dict(action), mapping.name)
 
 

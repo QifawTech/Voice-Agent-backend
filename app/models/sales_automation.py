@@ -148,6 +148,13 @@ class SalesFollowupRule(Base):
     cancel_on_reply: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     quiet_start: Mapped[str] = mapped_column(String(5), nullable=False, default="21:00")
     quiet_end: Mapped[str] = mapped_column(String(5), nullable=False, default="09:00")
+    # When this rule was last switched on, or its timing last changed. Silence
+    # that was already overdue at that moment is left alone: switching a rule
+    # on must not message everyone who went quiet months ago.
+    active_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # date_approaching: only remind about a date a person confirmed. A date the
+    # customer asked for is a request, not an appointment.
+    confirmed_date_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)
 
@@ -184,6 +191,11 @@ class SalesFollowup(Base):
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # exact: the customer's message names this one (WhatsApp's reply arrow or
+    # a button on it). inferred: it was simply the last thing we had sent.
+    reply_match: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    reply_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_messages.id", ondelete="SET NULL"), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)
@@ -226,6 +238,14 @@ class SalesBroadcast(Base):
     confirmed_by_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     confirmed_recipients: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # What the owner was last shown (phase 6): the exact people, and a
+    # fingerprint of the template, its blanks and the settings. The
+    # confirmation names this preview, so it can only mean these people and
+    # this content. Large, so loaded only when asked for.
+    preview: Mapped[dict | None] = mapped_column(JSON, nullable=True, deferred=True)
+    # The fingerprint of the content confirmed. Anything else is not sent.
+    confirmed_content: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmed_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -257,6 +277,11 @@ class SalesBroadcastRecipient(Base):
         UUID(as_uuid=True), ForeignKey("sales_messages.id", ondelete="SET NULL"), nullable=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reply_match: Mapped[str | None] = mapped_column(String(10), nullable=True)  # exact | inferred
+    reply_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_messages.id", ondelete="SET NULL"), nullable=True)
+    # The customer answered this broadcast with STOP, or stopped promotions.
+    unsubscribed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)
 

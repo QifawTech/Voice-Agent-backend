@@ -58,6 +58,9 @@ def create_engine():
         max_overflow=10,
         pool_pre_ping=True,
         pool_recycle=3600,  # Recycle connections after 1 hour
+        # A database error normally quotes the values it was given, such as a
+        # customer's number and message, and errors end up in the logs.
+        hide_parameters=not settings.DEBUG,
     )
 
     logger.info(

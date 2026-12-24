@@ -87,6 +87,19 @@ for _name in Settings.model_fields:
 for _name, _value in _TEST_VALUES.items():
     os.environ[_name] = _value
 
+# Uploaded files. Without this the default, storage/sales_media, is the
+# developer's own upload folder inside the repo, and every test run left its
+# photos and PDFs there next to the real ones. Each run gets a throwaway folder
+# outside the repo instead, removed when the run ends.
+if "SALES_MEDIA_DIR" not in _TEST_VALUES:
+    import atexit  # noqa: E402
+    import shutil  # noqa: E402
+    import tempfile  # noqa: E402
+
+    _MEDIA_DIR = tempfile.mkdtemp(prefix="sales_media_test_")
+    os.environ["SALES_MEDIA_DIR"] = _MEDIA_DIR
+    atexit.register(shutil.rmtree, _MEDIA_DIR, ignore_errors=True)
+
 
 # ---------------------------------------------------------------- network
 
@@ -184,3 +197,9 @@ def _check_database() -> None:
 
 
 _check_database()
+
+# A Windows console may not know every character a test or a traceback prints.
+# Show a "?" there; do not turn a printed line into a failed test.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(errors="replace")

@@ -84,6 +84,8 @@ def _business_line(m: SalesMessage) -> str:
         parts.append(f"[Sent the approved template “{p['template'].get('name')}”{why}]")
     elif auto.get("kind") == "followup":
         parts.append(f"[Automatic follow-up, rule “{auto.get('rule')}”]")
+    if auto.get("date") == "requested":
+        parts.append("[Its date is only what the customer asked for; the business has not confirmed it]")
     if p.get("saved_message_name"):
         parts.append(f"[Sent saved message “{p['saved_message_name']}”]")
     elif m.sender == "human":
@@ -255,9 +257,11 @@ async def load_context(db, redis, agent_id, conversation_id) -> tuple[dict, str]
     lead = await leads.current_lead(db, conversation)
     open_qs = [e.question for e in await leads.open_escalations(db, agent_id, conversation_id)]
     settings_row = await db.get(SalesSettings, agent_id)
-    lead_lines = leads.memory_lines(read_config(settings_row.config if settings_row else None), lead, open_qs)
+    cfg = read_config(settings_row.config if settings_row else None)
+    lead_lines = leads.memory_lines(cfg, lead, open_qs)
     context = {
         "summary": _summary(state["older_count"], state["older_items"], lead_lines),
         "messages": [line for e in state["entries"] for line in e["lines"]],
+        "date_confirmed": leads.date_confirmed(cfg, lead),
     }
     return context, source

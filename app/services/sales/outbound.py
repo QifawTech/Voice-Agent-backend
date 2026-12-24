@@ -333,12 +333,23 @@ async def deliver_one(session_factory, message_id, *, sender: Sender, now=None) 
             from app.services.sales import automation as automation_mod
 
             stop = await automation_mod.recheck_at_send(db, message, conversation, contact, now)
+            if stop is not None and stop.action == "defer":
+                # Right message, wrong moment (quiet hours, say). It goes back
+                # to waiting. Nothing was sent, so this is not an attempt.
+                message.status = OUT_QUEUED
+                message.next_attempt_at = stop.defer_until
+                message.attempts = claimed - 1
+                message.sending_started_at = None
+                await db.commit()
+                logger.info("sales_automation_deferred_at_send", message_id=str(message_id), code=stop.code,
+                            until=stop.defer_until.isoformat())
+                return OUT_QUEUED
             if stop is not None:
                 message.status = OUT_CANCELLED
-                message.error_code, message.error = stop[0][:40], stop[1]
-                await automation_mod.stop_item(db, automation_ref, message_id, stop[0], stop[1], now)
+                message.error_code, message.error = stop.code[:40], stop.reason
+                await automation_mod.stop_item(db, automation_ref, message_id, stop.code, stop.reason, now)
                 await db.commit()
-                logger.info("sales_automation_stopped_at_send", message_id=str(message_id), code=stop[0])
+                logger.info("sales_automation_stopped_at_send", message_id=str(message_id), code=stop.code)
                 return OUT_CANCELLED
         is_template = ((message.payload or {}).get("wire") or {}).get("type") == "template"
         if not is_template and not window_open(conversation.last_inbound_at, now):

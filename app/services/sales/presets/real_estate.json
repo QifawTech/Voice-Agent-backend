@@ -28,7 +28,7 @@
     "pipeline_stages": [
       {"key": "new", "label": "New enquiry", "kind": "open"},
       {"key": "qualified", "label": "Qualified", "kind": "open"},
-      {"key": "site_visit", "label": "Site visit planned", "kind": "open"},
+      {"key": "site_visit", "label": "Site visit requested", "kind": "open"},
       {"key": "negotiation", "label": "Negotiation", "kind": "open", "ai_may_set": false},
       {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
       {"key": "booked", "label": "Booked", "kind": "won", "ai_may_set": false},

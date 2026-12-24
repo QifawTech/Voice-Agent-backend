@@ -256,21 +256,31 @@ def _button_actions(cfg: SalesConfig, state: ChatState, msg: Incoming, button: T
     return [Action("flag", reason=f"Tapped “{button.title}”, which has no action set.", code="setup_problem")]
 
 
+# Buttons that change what the customer agreed to.
+_CONSENT_BUTTONS = ("opt_out", "stop_promotions", "opt_in_marketing")
+
+
 def decide(cfg: SalesConfig, state: ChatState, msg: Incoming, button: TappedButton | None = None) -> list[Action]:
     """The actions for one customer message, in order."""
     if msg.kind == "reaction":
         return []
-    if not state.agent_active:
-        return []
 
+    # Consent first, before anything can return early. A STOP must count while
+    # the assistant is switched off and while a person has the chat: it is the
+    # customer's decision, not part of the conversation.
     if msg.kind == "text" and is_stop(msg.text, cfg.extra_stop_words):
         if state.opted_out:
             return []  # already stopped: confirming twice is a second unwanted message
         actions = [Action("opt_out", reason="Said STOP on WhatsApp")]
-        if cfg.stop_reply:
+        if cfg.stop_reply and state.agent_active:
             actions.append(Action("send_text", text=_fill(cfg, state, cfg.stop_reply),
                                   dedupe_key=f"stop:{msg.id}"))
         return actions
+    if button is not None and (button.action or {}).get("type") in _CONSENT_BUTTONS and not state.opted_out:
+        actions = _button_actions(cfg, state, msg, button)
+        return actions if state.agent_active else [a for a in actions if a.type != "send_text"]
+    if not state.agent_active:
+        return []
 
     if state.opted_out:
         if msg.kind == "text" and is_start(msg.text):

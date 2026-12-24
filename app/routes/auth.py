@@ -11,13 +11,14 @@ API endpoints for admin user authentication:
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.logger import get_logger
 from app.middleware.auth import get_current_user
+from app.middleware.login_limiter import check_login_allowed, login_failed, login_succeeded
 from app.models.admin_user import AdminUser
 from app.schemas.auth import (
     PasswordChange,
@@ -91,7 +92,6 @@ async def register(
     logger.info(
         "user_registered",
         user_id=str(user.id),
-        email=user.email,
         role=user.role,
     )
 
@@ -106,6 +106,7 @@ async def register(
 )
 async def login(
     payload: UserLogin,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -116,6 +117,9 @@ async def login(
     - Checks account is active
     - Returns JWT token + user profile
     """
+    # Too many wrong passwords just now? See middleware/login_limiter.py.
+    await check_login_allowed(request, payload.email)
+
     # Find user by email
     result = await db.execute(
         select(AdminUser).where(AdminUser.email == payload.email)
@@ -124,6 +128,7 @@ async def login(
 
     # Check user exists and password matches
     if user is None or not verify_password(payload.password, user.hashed_password):
+        await login_failed(request, payload.email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
@@ -135,6 +140,8 @@ async def login(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is deactivated",
         )
+
+    await login_succeeded(request, payload.email)
 
     # Update last login time
     user.last_login_at = datetime.now(timezone.utc)
@@ -151,7 +158,7 @@ async def login(
         }
     )
 
-    logger.info("user_logged_in", user_id=str(user.id), email=user.email)
+    logger.info("user_logged_in", user_id=str(user.id))
 
     return TokenResponse(
         access_token=access_token,

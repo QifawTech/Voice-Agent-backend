@@ -23,3 +23,19 @@ Readme.md
 .idea
 .vscode
 test_livekit.html
+
+# Uploads made on a developer's machine, and local tool settings
+storage
+.claude
+stt_debug
+
+# Local password notes (also ignored by git). CI builds from a clean checkout,
+# but a build on a developer's machine would otherwise copy them in.
+*pass.txt
+**/*pass.txt
+
+# The automated suites run in CI, not in the image
+test_*.py
+testenv.py
+run_tests.py
+docker-compose*.yml

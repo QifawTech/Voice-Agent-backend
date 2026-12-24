@@ -29,19 +29,25 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select, update
 
+from app.models.agent import Agent
 from app.models.sales import (
     OUT_CANCELLED,
+    OUT_DELIVERED,
+    OUT_FAILED,
     OUT_QUEUED,
+    OUT_READ,
+    OUT_SENT,
     SalesCampaign,
     SalesContact,
     SalesConversation,
     SalesLead,
     SalesMessage,
     SalesSavedMessage,
+    SalesSettings,
 )
-from app.models.sales_automation import SalesBroadcastRecipient, SalesFollowup, SalesTemplate
-from app.services.sales import consent, templates
-from app.services.sales.config import SalesConfig
+from app.models.sales_automation import SalesBroadcastRecipient, SalesFollowup
+from app.services.sales import templates
+from app.services.sales.config import SalesConfig, read_config
 from app.services.sales.outbound import queue_message, window_open
 
 AUTOMATION_PREFIXES = ("followup:", "broadcast:")
@@ -69,6 +75,13 @@ REASONS = {
     "broadcast_cancelled": "The broadcast was cancelled.",
     "superseded": "A newer follow-up replaced this one.",
     "owner_cancelled": "Cancelled by a person.",
+    "content_changed": "The template, its values or the business details it prints changed after this was "
+                       "confirmed or prepared, so it was not sent.",
+    "audience_changed": "The customer no longer matches the audience that was chosen.",
+    "business_inactive": "This assistant is switched off.",
+    "date_not_confirmed": "The date is only what the customer asked for. Nobody has confirmed it.",
+    "date_in_question": "The customer asked for a different date. Waiting for a person to confirm which one is right.",
+    "quiet_hours": "Waiting for quiet hours to end.",
 }
 
 
@@ -122,16 +135,33 @@ def at_local(day, hhmm: str, tz: ZoneInfo) -> datetime:
 # ---------------------------------------------------------------- limits
 
 
+def _automated_today(now: datetime, not_counted: tuple):
+    return (SalesMessage.direction == "out",
+            or_(*[SalesMessage.dedupe_key.startswith(p) for p in AUTOMATION_PREFIXES]),
+            SalesMessage.status.notin_(not_counted), SalesMessage.created_at > now - timedelta(hours=24))
+
+
 async def sent_today(db, conversation_id, now: datetime, *, exclude_message=None) -> int:
-    """Automated follow-ups and broadcast messages to this customer in the last 24 hours."""
+    """
+    Automated follow-ups and broadcast messages to this customer in the last
+    24 hours. While planning, messages still waiting count too. At the last
+    moment (`exclude_message` given) only ones that have gone count, or two
+    waiting messages would each block the other.
+    """
+    skip = (OUT_CANCELLED, OUT_FAILED) if exclude_message is None else (OUT_CANCELLED, OUT_FAILED, OUT_QUEUED)
     q = select(func.count()).select_from(SalesMessage).where(
-        SalesMessage.conversation_id == conversation_id, SalesMessage.direction == "out",
-        or_(*[SalesMessage.dedupe_key.startswith(p) for p in AUTOMATION_PREFIXES]),
-        SalesMessage.status.notin_((OUT_CANCELLED, "failed")),
-        SalesMessage.created_at > now - timedelta(hours=24))
+        SalesMessage.conversation_id == conversation_id, *_automated_today(now, skip))
     if exclude_message is not None:
         q = q.where(SalesMessage.id != exclude_message)
     return (await db.execute(q)).scalar_one()
+
+
+async def sent_today_many(db, agent_id, now: datetime) -> dict:
+    """The same count for every chat of one business, in one query: conversation id -> count."""
+    return dict((await db.execute(
+        select(SalesMessage.conversation_id, func.count()).where(
+            SalesMessage.agent_id == agent_id, *_automated_today(now, (OUT_CANCELLED, OUT_FAILED)))
+        .group_by(SalesMessage.conversation_id))).all())
 
 
 def _simulated(conversation: SalesConversation, contact: SalesContact) -> bool:
@@ -141,9 +171,15 @@ def _simulated(conversation: SalesConversation, contact: SalesContact) -> bool:
 # ---------------------------------------------------------------- the content
 
 
+def campaign_over(campaign: SalesCampaign | None, now: datetime) -> bool:
+    return campaign is not None and (not campaign.is_active or campaign.archived_at is not None
+                                     or campaign.ends_at <= now)
+
+
 async def content_for(db, agent, cfg: SalesConfig, *, conversation: SalesConversation, contact: SalesContact,
                       lead: SalesLead | None, campaign: SalesCampaign | None, saved_message_id, template_id,
-                      overrides: dict | None, now: datetime, template_only: bool = False) -> Decision:
+                      overrides: dict | None, now: datetime, template_only: bool = False,
+                      mark_requested_dates: bool = True) -> Decision:
     """
     What to send: the saved message while the 24-hour window is open, else the
     approved template. Returns a Decision with action "send", or why not.
@@ -173,15 +209,21 @@ async def content_for(db, agent, cfg: SalesConfig, *, conversation: SalesConvers
     issues = templates.problems(row, mapping)
     if issues:
         return _no("skip", "template_unusable", issues[0][1])
+    if templates.uses_campaign(mapping, overrides) and campaign_over(campaign, now):
+        # "20% off till 15 Jan" must not go out on the 16th.
+        return _no("skip", "campaign_ended")
     try:
-        filled = templates.fill(row, mapping, templates.Context(cfg=cfg, contact=contact, lead=lead,
-                                                                  campaign=campaign), overrides=overrides)
+        filled = templates.fill(row, mapping, templates.Context(
+            cfg=cfg, contact=contact, lead=lead, campaign=campaign,
+            mark_requested_dates=mark_requested_dates), overrides=overrides)
     except templates.TemplateError as exc:
         return _no("skip", "template_unusable", str(exc))
     return Decision("send", wire=filled.wire, kind="template", body=filled.text,
                     record={"template": {"name": row.name, "language": row.language, "category": row.category,
                                          "id": str(mapping.id)},
                             "buttons": [{"title": b["title"]} for b in filled.buttons if b["type"] == "QUICK_REPLY"],
+                            "content": templates.fingerprint(row, mapping, cfg, overrides),
+                            "overrides": overrides or {},
                             "msg_kind": "template", "marketing": templates.is_marketing(row)})
 
 
@@ -218,6 +260,11 @@ async def queue(db, *, conversation: SalesConversation, decision: Decision, dedu
 # read are both "sent" here; the message keeps the finer detail.
 _ITEM_STATUS = {"sent": "sent", "delivered": "sent", "read": "sent", "failed": "failed",
                 "uncertain": "uncertain", "cancelled": "cancelled"}
+# Which answers may still be replaced by a later one. WhatsApp can accept a
+# message and then report minutes later that it could not deliver it, and an
+# "uncertain" one is usually settled by its delivery report.
+_FROM = {"sent": ("claimed", "uncertain", "failed"), "failed": ("claimed", "uncertain", "sent"),
+         "uncertain": ("claimed",), "cancelled": ("claimed",)}
 
 
 async def sync_from_message(db, automation: dict | None, message_id, message_status: str, now: datetime, *,
@@ -233,6 +280,10 @@ async def sync_from_message(db, automation: dict | None, message_id, message_sta
     values: dict = {"status": status, "updated_at": now}
     if status == "sent":
         values.update(sent_at=now, reason_code="", reason="")
+    elif status == "failed":
+        # Not sent after all: it must not be counted as sent.
+        values.update(sent_at=None, reason_code=(code or "failed")[:30],
+                      reason=reason or "WhatsApp could not deliver it.")
     elif status == "uncertain":
         values.update(reason_code="uncertain",
                       reason="The worker stopped before WhatsApp's answer was recorded. It may or may not have "
@@ -241,16 +292,18 @@ async def sync_from_message(db, automation: dict | None, message_id, message_sta
         values.update(reason_code=code[:30], reason=reason or REASONS.get(code, code))
     if automation.get("kind") == "followup":
         values["finished_at"] = now
-        await db.execute(update(SalesFollowup).where(SalesFollowup.id == item_id, SalesFollowup.status == "claimed",
-                                                     SalesFollowup.message_id == message_id).values(**values))
+        await db.execute(update(SalesFollowup).where(
+            SalesFollowup.id == item_id, SalesFollowup.status.in_(_FROM[status]),
+            SalesFollowup.message_id == message_id).values(**values))
     elif automation.get("kind") == "broadcast":
         await db.execute(update(SalesBroadcastRecipient).where(
-            SalesBroadcastRecipient.id == item_id, SalesBroadcastRecipient.status == "claimed",
+            SalesBroadcastRecipient.id == item_id, SalesBroadcastRecipient.status.in_(_FROM[status]),
             SalesBroadcastRecipient.message_id == message_id).values(**values))
 
 
 SKIP_CODES = {"no_marketing_consent", "promotions_paused", "window_closed_no_template", "daily_limit",
-              "not_connected", "template_unusable", "date_passed", "nothing_to_send", "saved_missing"}
+              "not_connected", "template_unusable", "date_passed", "nothing_to_send", "saved_missing",
+              "content_changed", "audience_changed", "business_inactive", "date_not_confirmed"}
 
 
 async def stop_item(db, automation: dict | None, message_id, code: str, reason: str, now: datetime) -> None:
@@ -275,9 +328,10 @@ async def stop_item(db, automation: dict | None, message_id, code: str, reason: 
 
 async def reconcile(db, now: datetime) -> int:
     """
-    The safety net: any follow-up or recipient still marked as being sent
-    whose message has its final answer is brought into line. Covers a worker
-    that stopped between sending and writing down the result.
+    The safety net: any follow-up or recipient whose status disagrees with
+    its message's final answer is brought into line. Covers a worker that
+    stopped between sending and writing down the result, and an answer
+    WhatsApp changed later.
     """
     moved = 0
     for model in (SalesFollowup, SalesBroadcastRecipient):
@@ -285,7 +339,12 @@ async def reconcile(db, now: datetime) -> int:
             select(model.id, model.message_id, SalesMessage.status, SalesMessage.payload, SalesMessage.error_code,
                    SalesMessage.error)
             .join(SalesMessage, SalesMessage.id == model.message_id)
-            .where(model.status == "claimed", SalesMessage.status.in_(tuple(_ITEM_STATUS))).limit(500))).all()
+            .where(or_(
+                (model.status == "claimed") & SalesMessage.status.in_(tuple(_ITEM_STATUS)),
+                (model.status == "uncertain") & SalesMessage.status.in_((OUT_SENT, OUT_DELIVERED, OUT_READ, OUT_FAILED)),
+                (model.status == "sent") & (SalesMessage.status == OUT_FAILED),
+                (model.status == "failed") & SalesMessage.status.in_((OUT_DELIVERED, OUT_READ)),
+            )).limit(500))).all()
         for r in rows:
             auto = (r.payload or {}).get("automation")
             await sync_from_message(db, auto, r.message_id, r.status, now, code=r.error_code, reason=r.error)
@@ -304,7 +363,7 @@ async def _withdraw_queued(db, ids: list, code: str, now: datetime) -> None:
 
 
 async def cancel_followups(db, *, code: str, now: datetime, conversation_id=None, contact_id=None, lead_id=None,
-                           only_cancel_on_reply: bool = False, reason: str | None = None) -> int:
+                           followup_id=None, only_cancel_on_reply: bool = False, reason: str | None = None) -> int:
     """
     Cancel waiting follow-ups: those not yet sent, and those queued but not
     yet picked up by the worker (their message is withdrawn too). A message
@@ -314,6 +373,8 @@ async def cancel_followups(db, *, code: str, now: datetime, conversation_id=None
 
     q = select(SalesFollowup.id, SalesFollowup.message_id, SalesFollowup.status).where(
         SalesFollowup.status.in_(("scheduled", "claimed")))
+    if followup_id is not None:
+        q = q.where(SalesFollowup.id == followup_id)
     if conversation_id is not None:
         q = q.where(SalesFollowup.conversation_id == conversation_id)
     if contact_id is not None:
@@ -368,40 +429,102 @@ async def cancel_recipients(db, *, code: str, now: datetime, conversation_id=Non
     return len(ids)
 
 
+REPLY_WINDOW = timedelta(days=7)
+# WhatsApp stamps the customer's messages to the second and ours are finer,
+# so a reply in the same second may look a moment older than our message.
+_CLOCK_SLACK = timedelta(seconds=2)
+_ITEMS = {"followup": SalesFollowup, "broadcast": SalesBroadcastRecipient}
+
+
 async def on_customer_message(db, conversation: SalesConversation, message, now: datetime, *,
-                              stopping: bool = False) -> None:
+                              stopping: bool = False, credit: bool = True) -> None:
     """
     A customer wrote. Follow-ups waiting for a reply are no longer needed,
-    and if this answers one of our templates, the template is credited.
+    and if this answers one of our messages, that ONE message is credited.
+
+    The problem: Priya got a follow-up on Monday and the Pongal broadcast on
+    Wednesday. On Thursday she wrote "yes". Counting that as an answer to both
+    makes both look twice as good as they are. So one message is credited:
+
+      exact     her message names it: she used WhatsApp's reply arrow, or
+                tapped a button on it (WhatsApp sends us its id)
+      inferred  she just wrote, and it was the last thing we had sent her,
+                within 7 days. A good guess, and always shown as one.
+
+    If she names a message that is not automated, or the last thing we sent
+    was an ordinary reply, no follow-up or broadcast is credited.
 
     `stopping`: the message is STOP. Then nothing is cancelled or credited
     here; the opt-out that follows cancels everything with the reason "the
-    customer sent STOP", and a STOP is counted as an unsubscribe, not a reply.
+    customer sent STOP". `credit` False: STOP or "stop promotions", counted as
+    an unsubscribe (credit_unsubscribe), not as a reply.
     """
     if not stopping:
         await cancel_followups(db, code="customer_replied", now=now, conversation_id=conversation.id,
                                only_cancel_on_reply=True)
-    ctx = ((message.payload or {}).get("context") or {}).get("id")
-    if ctx:
-        original = (await db.execute(select(SalesMessage).where(
-            SalesMessage.wa_message_id == ctx, SalesMessage.conversation_id == conversation.id))).scalar_one_or_none()
-        auto = ((original.payload or {}).get("automation") if original else None) or None
-        if auto:
-            message.payload = {**(message.payload or {}), "in_reply_to": {
-                **auto, "message_id": str(original.id),
-                "template": ((original.payload or {}).get("template") or {}).get("name")}}
-    if stopping:
+    original = await _named_message(db, conversation, message)
+    auto = ((original.payload or {}).get("automation") if original else None) or None
+    if auto:
+        message.payload = {**(message.payload or {}), "in_reply_to": {
+            **auto, "message_id": str(original.id), "match": "exact",
+            "template": ((original.payload or {}).get("template") or {}).get("name")}}
+    if stopping or not credit:
         return
-    # Credit the latest automated message this customer is answering (a reply
-    # within 7 days of it), whether or not they used WhatsApp's reply arrow.
-    since = now - timedelta(days=7)
-    await db.execute(update(SalesFollowup).where(
-        SalesFollowup.conversation_id == conversation.id, SalesFollowup.status == "sent",
-        SalesFollowup.replied_at.is_(None), SalesFollowup.sent_at > since).values(replied_at=now, updated_at=now))
-    await db.execute(update(SalesBroadcastRecipient).where(
-        SalesBroadcastRecipient.conversation_id == conversation.id, SalesBroadcastRecipient.status == "sent",
-        SalesBroadcastRecipient.replied_at.is_(None), SalesBroadcastRecipient.sent_at > since)
-        .values(replied_at=now, updated_at=now))
+    match = "exact"
+    if original is None:
+        if ((message.payload or {}).get("context") or {}).get("id"):
+            return  # it names a message we do not have: not one of these
+        original, match = await _last_sent_before(db, conversation, message.received_at or now), "inferred"
+        auto = ((original.payload or {}).get("automation") if original else None) or None
+    model = _ITEMS.get((auto or {}).get("kind"))
+    if model is None:
+        return
+    # Only this item, only once. A message that was answered did arrive, so
+    # one whose delivery was uncertain can be credited too.
+    await db.execute(update(model).where(
+        model.message_id == original.id, model.conversation_id == conversation.id,
+        model.status.in_(("sent", "uncertain")), model.replied_at.is_(None))
+        .values(replied_at=now, reply_match=match, reply_message_id=message.id, updated_at=now))
+
+
+async def _named_message(db, conversation: SalesConversation, message) -> SalesMessage | None:
+    """The message of ours this one points at, by WhatsApp's own id. Only in this chat."""
+    ctx = ((message.payload or {}).get("context") or {}).get("id")
+    if not ctx:
+        return None
+    return (await db.execute(select(SalesMessage).where(
+        SalesMessage.wa_message_id == str(ctx), SalesMessage.conversation_id == conversation.id,
+        SalesMessage.direction == "out"))).scalar_one_or_none()
+
+
+async def _last_sent_before(db, conversation: SalesConversation, at: datetime) -> SalesMessage | None:
+    """The last thing the customer had received from us when they wrote, if within 7 days."""
+    sent = func.coalesce(SalesMessage.sent_at, SalesMessage.sending_started_at, SalesMessage.created_at)
+    return (await db.execute(
+        select(SalesMessage).where(
+            SalesMessage.conversation_id == conversation.id, SalesMessage.direction == "out",
+            SalesMessage.status.in_((OUT_SENT, OUT_DELIVERED, OUT_READ)),
+            sent <= at + _CLOCK_SLACK, sent > at - REPLY_WINDOW)
+        .order_by(sent.desc(), SalesMessage.created_at.desc()).limit(1))).scalar_one_or_none()
+
+
+async def credit_unsubscribe(db, conversation: SalesConversation, message, now: datetime) -> None:
+    """
+    STOP, or "stop promotions": counted against one broadcast at most. The one
+    the customer named, else the latest one they got in the last 7 days.
+    """
+    R = SalesBroadcastRecipient
+    named = await _named_message(db, conversation, message)
+    at = message.received_at or now
+    q = select(R.id).where(R.conversation_id == conversation.id, R.status.in_(("sent", "uncertain")))
+    if named is not None and ((named.payload or {}).get("automation") or {}).get("kind") == "broadcast":
+        q = q.where(R.message_id == named.id)
+    else:
+        q = q.where(R.sent_at <= at + _CLOCK_SLACK, R.sent_at > at - REPLY_WINDOW).order_by(R.sent_at.desc())
+    rid = (await db.execute(q.limit(1))).scalar_one_or_none()
+    if rid is not None:
+        await db.execute(update(R).where(R.id == rid, R.unsubscribed_at.is_(None))
+                         .values(unsubscribed_at=now, updated_at=now))
 
 
 async def on_takeover(db, conversation: SalesConversation, now: datetime) -> int:
@@ -438,41 +561,76 @@ async def on_opt_out(db, contact: SalesContact, now: datetime, *, marketing_only
 
 
 async def recheck_at_send(db, message: SalesMessage, conversation: SalesConversation, contact: SalesContact,
-                          now: datetime) -> tuple[str, str] | None:
+                          now: datetime) -> Decision | None:
     """
     Called by the worker under the chat lock, just before the network call.
-    Returns (code, reason) if this automated message must not go, else None.
-    """
-    from app.models.sales_automation import SalesFollowupRule
+    None: send it. "defer": not now, at `defer_until`. Anything else: never.
 
-    auto = (message.payload or {}).get("automation") or {}
-    marketing = bool((message.payload or {}).get("marketing")) or auto.get("purpose") == "marketing"
-    if contact.opted_out_at is not None:
-        return "opted_out", REASONS["opted_out"]
-    if conversation.mode == "human":
-        return "owner_took_over", REASONS["owner_took_over"]
-    if marketing and not consent.can_promote(contact):
-        return "no_marketing_consent", REASONS["no_marketing_consent"]
-    if marketing and conversation.promotions_paused_at is not None:
-        return "promotions_paused", REASONS["promotions_paused"]
-    if (message.payload or {}).get("wire", {}).get("type") != "template" and not window_open(
-            conversation.last_inbound_at, now):
-        return "window_closed_no_template", "The 24-hour window closed before this saved message could be sent."
-    if auto.get("kind") == "followup":
-        fu = await db.get(SalesFollowup, uuid.UUID(auto["id"]))
-        if fu is None:
-            return "rule_deleted", REASONS["rule_deleted"]
-        rule = await db.get(SalesFollowupRule, fu.rule_id)
-        if rule is None:
-            return "rule_deleted", REASONS["rule_deleted"]
-        if not rule.enabled:
-            return "rule_disabled", REASONS["rule_disabled"]
-        if rule.cancel_on_reply and conversation.last_inbound_at and conversation.last_inbound_at > fu.created_at:
-            return "customer_replied", REASONS["customer_replied"]
-        if fu.lead_id:
-            lead = await db.get(SalesLead, fu.lead_id)
-            if lead is not None and lead.stage_kind == "won":
-                return "lead_won", REASONS["lead_won"]
-            if lead is not None and lead.stage_kind == "lost":
-                return "lead_lost", REASONS["lead_lost"]
+    The same questions as when it was queued (followups.why_stop,
+    broadcasts.why_stop), asked again, because minutes or a night may have
+    passed in between: the worker was down, or WhatsApp said "try later".
+    """
+    from app.services.sales import broadcasts, followups
+
+    payload = message.payload or {}
+    auto = payload.get("automation") or {}
+    try:
+        item_id = uuid.UUID(str(auto.get("id")))
+    except ValueError:
+        return _no("cancel", "rule_deleted")
+    # Read afresh: the owner may have changed any of these since.
+    agent = (await db.execute(select(Agent).where(Agent.id == message.agent_id))).scalar_one()
+    settings_row = await db.get(SalesSettings, message.agent_id)
+    cfg = read_config(settings_row.config if settings_row else None)
+    lead = await db.get(SalesLead, conversation.lead_id) if conversation.lead_id else None
+
+    if auto.get("kind") == "broadcast":
+        stop = await broadcasts.why_stop(db, item_id, conversation, contact, lead, agent, cfg, now)
+        quiet = (cfg.automation.quiet_start, cfg.automation.quiet_end)
+    else:
+        stop, quiet = await followups.recheck(db, item_id, conversation, contact, agent, cfg, now,
+                                              marketing=bool(payload.get("marketing")))
+    if stop is not None:
+        return stop
+
+    if (payload.get("wire") or {}).get("type") == "template":
+        stop = await _template_still_same(db, agent, cfg, payload, lead, now)
+        if stop is not None:
+            return stop
+    else:
+        if not window_open(conversation.last_inbound_at, now):
+            return Decision("skip", "window_closed_no_template",
+                            "The 24-hour window closed before this saved message could be sent.")
+        if payload.get("saved_message_id"):
+            gone = (await db.execute(select(SalesSavedMessage.id).where(
+                SalesSavedMessage.id == uuid.UUID(str(payload["saved_message_id"])),
+                SalesSavedMessage.agent_id == agent.id))).scalar_one_or_none() is None
+            if gone:
+                return _no("skip", "saved_missing")
+    until = quiet_until(now, *quiet, zone(cfg))
+    if until is not None:
+        return Decision("defer", "quiet_hours", REASONS["quiet_hours"], defer_until=until)
+    if await sent_today(db, conversation.id, now, exclude_message=message.id) >= cfg.automation.daily_limit:
+        return _no("skip", "daily_limit")
+    return None
+
+
+async def _template_still_same(db, agent, cfg: SalesConfig, payload: dict, lead: SalesLead | None,
+                               now: datetime) -> Decision | None:
+    """Still approved by Meta, still switched on, and word for word what was prepared."""
+    used = payload.get("template") or {}
+    mapping = await templates.get_mapping(db, agent.id, used.get("id"))
+    if mapping is None:
+        return _no("skip", "template_unusable", "It was removed from this business's templates.")
+    row = await templates.meta_row(db, agent, mapping.name, mapping.language)
+    issues = templates.problems(row, mapping)
+    if issues:
+        return _no("skip", "template_unusable", issues[0][1])
+    overrides = payload.get("overrides") or None
+    if payload.get("content") != templates.fingerprint(row, mapping, cfg, overrides):
+        return _no("skip", "content_changed")
+    if templates.uses_campaign(mapping, overrides) and lead is not None:
+        cid = lead.current_campaign_id or lead.first_campaign_id
+        if cid and campaign_over(await db.get(SalesCampaign, cid), now):
+            return _no("skip", "campaign_ended")
     return None

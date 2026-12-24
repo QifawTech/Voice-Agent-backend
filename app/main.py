@@ -15,10 +15,13 @@ from datetime import datetime, timezone
 #test
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DBAPIError, DataError
 
 from app.config import get_settings
 from app.database import close_database, verify_database_connection
 from app.logger import get_logger, setup_logging
+from app.middleware.body_limit import BodyLimitMiddleware
 from app.redis_client import close_redis, init_redis, verify_redis_connection
 from app.services.action_router import close_http_client
 
@@ -159,6 +162,23 @@ def create_app() -> FastAPI:
         # exactly the combination browsers forbid.
         response.headers["Vary"] = "Origin"
         return response
+
+    # ---- Request size limit ----
+    # Added last, so it is the outermost layer and sees each request first.
+    app.add_middleware(BodyLimitMiddleware)
+
+    # ---- Values Postgres cannot store ----
+    # A NUL character pasted into a form, or a number with too many digits, is
+    # a mistake in the request, not a server fault: 422 with a sentence, not
+    # a bare 500. Everything else the database raises is still a 500.
+    @app.exception_handler(DBAPIError)
+    async def unstorable_value(request: Request, exc: DBAPIError):
+        code = str(getattr(exc.orig, "sqlstate", None) or "")
+        if code.startswith("22") or isinstance(exc, DataError):
+            logger.warning("request_value_not_storable", path=request.url.path, sqlstate=code)
+            return JSONResponse(status_code=422, content={
+                "detail": "Something you entered has a character or number that cannot be saved."})
+        raise exc
 
     # ---- Health Check ----
     @app.get(

@@ -406,7 +406,11 @@ class SalesOffering(Base):
         DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
     )
 
-    __table_args__ = (UniqueConstraint("agent_id", "code", name="uq_sales_offerings_agent_code"),)
+    __table_args__ = (
+        UniqueConstraint("agent_id", "code", name="uq_sales_offerings_agent_code"),
+        Index("ix_sales_offerings_agent", "agent_id", "is_active"),
+        Index("ix_sales_offerings_search", "search", postgresql_using="gin"),
+    )
 
 
 class SalesKnowledge(Base):
@@ -427,6 +431,11 @@ class SalesKnowledge(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_sales_knowledge_agent", "agent_id", "is_active"),
+        Index("ix_sales_knowledge_search", "search", postgresql_using="gin"),
     )
 
 
@@ -458,6 +467,8 @@ class SalesOffer(Base):
         DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
     )
 
+    __table_args__ = (Index("ix_sales_offers_agent", "agent_id", "is_active"),)
+
 
 class SalesMedia(Base):
     """
@@ -485,6 +496,11 @@ class SalesMedia(Base):
     meta_phone_number_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     meta_media_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+
+    __table_args__ = (
+        Index("ix_sales_media_agent", "agent_id"),
+        Index("ix_sales_media_offering", "offering_id"),
+    )
 
 
 class SalesSavedMessage(Base):

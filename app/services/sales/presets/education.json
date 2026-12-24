@@ -22,7 +22,7 @@
     "pipeline_stages": [
       {"key": "new", "label": "New", "kind": "open"},
       {"key": "interested", "label": "Interested", "kind": "open"},
-      {"key": "demo_booked", "label": "Demo class booked", "kind": "open"},
+      {"key": "demo_booked", "label": "Demo class requested", "kind": "open"},
       {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
       {"key": "enrolled", "label": "Enrolled", "kind": "won", "ai_may_set": false},
       {"key": "lost", "label": "Lost", "kind": "lost", "ai_may_set": false}

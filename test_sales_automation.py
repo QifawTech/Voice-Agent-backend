@@ -27,8 +27,8 @@ What it proves:
    7. Takeover cancels and pauses promotions; resuming the AI does not restart them.
    8. Ended campaigns and offers stop their follow-ups; dates; quiet hours.
    9. Two scheduler runs at once: one message. Restart and "uncertain".
-  10. Broadcasts: who is eligible and why not; explicit confirmation with the
-      exact count; consent changes after scheduling; cancel; throttling.
+  10. Broadcasts: who is eligible and why not; explicit confirmation of the
+      exact preview (test_sales_safety.py has the edge cases); consent changes after scheduling; cancel; throttling.
   11. Rate limits and safe retries.
   12. One business can never reach another's templates, rules, broadcasts,
       follow-ups or consent.
@@ -390,7 +390,7 @@ class Chat:
                 lead = await db.get(SalesLead, c.lead_id)
                 lead.stage_changed_at = lead.stage_changed_at - d
             await db.execute(update(SalesMessage).where(SalesMessage.conversation_id == c.id).values(
-                created_at=SalesMessage.created_at - d))
+                created_at=SalesMessage.created_at - d, sent_at=SalesMessage.sent_at - d))
             await db.execute(update(SalesFollowup).where(SalesFollowup.conversation_id == c.id).values(
                 created_at=SalesFollowup.created_at - d, due_at=SalesFollowup.due_at - d))
             await db.execute(update(SalesFollowup).where(SalesFollowup.conversation_id == c.id,
@@ -441,6 +441,22 @@ async def map_standard(w: World, key: str) -> dict:
                            "2": {"type": "stop_promotions"}}})
     ids["checking_in"] = resp.json()["mapping"]["id"]
     return ids
+
+
+async def preview_bc(w: World, key: str, broadcast_id: str) -> dict:
+    async with w.http() as http:
+        return (await http.post(f"{w.r(key)}/broadcasts/{broadcast_id}/preview")).json()
+
+
+def yes(pv: dict, **kw) -> dict:
+    """The owner's confirmation of exactly this preview."""
+    return {"confirm": True, "preview_token": pv["preview_token"], "expected_recipients": pv["eligible"], **kw}
+
+
+async def patch_lead(w: World, key: str, chat, **body):
+    lead = await chat.lead()
+    async with w.http() as http:
+        return await http.patch(f"{w.r(key)}/leads/{lead.id}", json=body)
 
 
 async def make_rule(w: World, key: str, **kw) -> dict:
@@ -950,6 +966,10 @@ async def test_campaigns_dates_quiet(w: World):
     async def dated():
         return [f for f in await c.followups() if f.anchor.startswith("date:")]
 
+    check("a date the customer only asked for is not an appointment: no reminder is planned", not await dated())
+    ok = await patch_lead(w, "realty", c, confirm=[date_key])
+    check("the owner confirms the date", ok.status_code == 200, ok.text[:200])
+    await _plan_once()
     fu = (await dated())[0]
     expected = automation.at_local(visit, "11:00", automation.zone(cfg)) - DAY
     check("the visit reminder is due at 11:00 business time, one day before", fu.due_at == expected,
@@ -959,12 +979,16 @@ async def test_campaigns_dates_quiet(w: World):
     check("'see you then' does not cancel a visit reminder", fu.status == "scheduled", fu.status)
     new_day = visit + timedelta(days=1)
     await c.send(f"Sorry, can we make it {new_day.isoformat()}?", llm=ScriptLLM(saver({date_key: new_day.isoformat()})))
-    async with async_session_factory() as db:
-        await followups.plan(db, now())
-        await db.commit()
     await run_clock(w, at=fu.due_at + timedelta(minutes=1), chats=[c])
+    held = (await dated())[0]
+    check("the customer asked for another day after it was confirmed: the reminder waits for the owner, "
+          "it does not go out with the old date", held.status == "scheduled"
+          and held.reason_code == "date_in_question" and held.message_id is None, (held.status, held.reason_code))
+    ok = await patch_lead(w, "realty", c, accept_suggestions=[date_key])
+    await _plan_once()
+    await run_clock(w, at=held.due_at + timedelta(minutes=1), chats=[c])
     fus = await dated()
-    check("the date changed: the old reminder is cancelled as replaced, a new one is planned",
+    check("the owner accepts the new day: the old reminder is cancelled as replaced, a new one is planned",
           fus[0].status == "cancelled" and fus[0].reason_code == "superseded" and len(fus) == 2
           and fus[1].anchor.endswith(new_day.isoformat()), [(f.status, f.anchor) for f in fus])
 
@@ -1105,20 +1129,17 @@ async def test_broadcasts(w: World):
     asha = next(p for p in pv["recipients"] if p["customer"] == "Asha")
     check("a per-recipient preview shows exactly what Asha will read", "Hello Asha!" in asha["text"], asha["text"])
     async with w.http() as http:
-        no = await http.post(f"{w.r()}/broadcasts/{b['id']}/schedule", json={"confirm": False,
-                                                                           "expected_recipients": pv["eligible"]})
+        no = await http.post(f"{w.r()}/broadcasts/{b['id']}/schedule", json=yes(pv, confirm=False))
         check("nothing is scheduled without the owner's explicit confirmation", no.status_code == 422, no.text)
-        wrong = await http.post(f"{w.r()}/broadcasts/{b['id']}/schedule", json={
-            "confirm": True, "expected_recipients": pv["eligible"] + 1})
+        wrong = await http.post(f"{w.r()}/broadcasts/{b['id']}/schedule", json=yes(
+            pv, expected_recipients=pv["eligible"] + 1))
         check("a confirmation for a different number than the audience now has is refused, with the new number",
               wrong.status_code == 409 and wrong.json()["detail"]["code"] == "count_changed", wrong.text[:200])
     async with w.http(role="viewer") as http:
-        v = await http.post(f"{w.r()}/broadcasts/{b['id']}/schedule", json={"confirm": True,
-                                                                          "expected_recipients": pv["eligible"]})
+        v = await http.post(f"{w.r()}/broadcasts/{b['id']}/schedule", json=yes(pv))
     check("only a role that manages the business can start a broadcast", v.status_code == 403, v.status_code)
     async with w.http() as http:
-        ok = await http.post(f"{w.r()}/broadcasts/{b['id']}/schedule", json={
-            "confirm": True, "expected_recipients": pv["eligible"]})
+        ok = await http.post(f"{w.r()}/broadcasts/{b['id']}/schedule", json=yes(pv))
     sb = ok.json()
     check("confirmed: scheduled, with who confirmed and how many", ok.status_code == 200
           and sb["status"] == "scheduled" and sb["confirmed_recipients"] == pv["eligible"] and sb["confirmed_by"],
@@ -1153,8 +1174,7 @@ async def test_broadcasts(w: World):
             "name": "New arrivals", "template_id": w.ids["festive_offer"], "audience": {"data": "test"},
             "per_minute": 50})).json()
         pv2 = (await http.post(f"{w.r()}/broadcasts/{b2['id']}/preview")).json()
-        await http.post(f"{w.r()}/broadcasts/{b2['id']}/schedule", json={"confirm": True,
-                                                                        "expected_recipients": pv2["eligible"]})
+        await http.post(f"{w.r()}/broadcasts/{b2['id']}/schedule", json=yes(pv2))
     await broadcasts.dispatch(async_session_factory, now=now())
     target = next(c for c in people.values() if c.name == "Asha")
     await target.send("STOP")
@@ -1172,8 +1192,8 @@ async def test_broadcasts(w: World):
         b3 = (await http.post(f"{w.r()}/broadcasts", json={
             "name": "Later", "template_id": w.ids["festive_offer"], "audience": {"data": "test"}})).json()
         pv3 = (await http.post(f"{w.r()}/broadcasts/{b3['id']}/preview")).json()
-        s3 = await http.post(f"{w.r()}/broadcasts/{b3['id']}/schedule", json={
-            "confirm": True, "expected_recipients": pv3["eligible"], "send_at": (now() + DAY).isoformat()})
+        s3 = await http.post(f"{w.r()}/broadcasts/{b3['id']}/schedule", json=yes(
+            pv3, send_at=(now() + DAY).isoformat()))
         c3 = await http.post(f"{w.r()}/broadcasts/{b3['id']}/cancel")
         d3 = (await http.get(f"{w.r()}/broadcasts/{b3['id']}")).json()
     check("a scheduled broadcast can be cancelled: every recipient cancelled, and the limit is said plainly",
@@ -1197,8 +1217,8 @@ async def test_broadcasts(w: World):
     async with w.http() as http:
         b4 = (await http.post(f"{w.r()}/broadcasts", json={
             "name": "Paused", "template_id": w.ids["festive_offer"], "audience": {"data": "test"}})).json()
-        s4 = await http.post(f"{w.r()}/broadcasts/{b4['id']}/schedule", json={"confirm": True,
-                                                                            "expected_recipients": 1})
+        s4 = await http.post(f"{w.r()}/broadcasts/{b4['id']}/schedule", json={
+            "confirm": True, "preview_token": "x", "expected_recipients": 1})
     check("a template Meta paused cannot be broadcast", s4.status_code == 409
           and s4.json()["detail"]["code"] == "not_approved", s4.text[:200])
     async with async_session_factory() as db:
@@ -1380,9 +1400,12 @@ async def test_template_replies(w: World):
     # A reply to a follow-up credits it and cancels the rest.
     p = w.c_priya
     fus = [f for f in await p.followups() if f.status == "sent"]
+    await p.age(40)  # they were sent by a clock up to 33 hours ahead: put them in the past
     await p.send("Sorry for the delay, yes I'm still interested")
     fus2 = {f.id: f for f in await p.followups()}
-    check("a reply within 7 days credits the follow-up it answers", fus and fus2[fus[-1].id].replied_at is not None)
+    check("a reply within 7 days credits the last follow-up it got, as inferred, and only that one",
+          len(fus) == 2 and fus2[fus[-1].id].reply_match == "inferred" and fus2[fus[0].id].replied_at is None,
+          [(f.attempt, f.reply_match) for f in fus2.values()])
 
 
 # ================================================================ 15. industries, purity, scheduler

@@ -41,10 +41,16 @@ SUITES = [
     "test_sales_campaigns.py",
     "test_sales_leads.py",
     "test_sales_automation.py",
+    "test_sales_safety.py",
+    "test_sales_e2e.py",
+    "test_sales_security.py",
 ]
 
 
 def main() -> int:
+    # A Windows console may not know every character a suite prints (Tamil, box
+    # lines). Show a '?' there; never crash while reporting a failure.
+    sys.stdout.reconfigure(errors="replace")
     wanted = sys.argv[1:]
     here = os.path.dirname(os.path.abspath(__file__))
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}

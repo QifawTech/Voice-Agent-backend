@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
@@ -395,6 +396,17 @@ async def upload_media(agent_id: UUID, file: UploadFile = File(...), offering_id
     return _mview(m)
 
 
+def _inline(filename: str) -> str:
+    """
+    The header that names a file. Headers may only hold plain English letters,
+    so a photo called "பட்டு.jpg" made the download fail. The real name goes in
+    `filename*`, percent-encoded, which every browser reads; the first name is
+    the fallback.
+    """
+    plain = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in filename)
+    return f"inline; filename=\"{plain}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
+
 @router.get("/media/{media_id}/file")
 async def media_file(agent_id: UUID, media_id: UUID, current_user: AdminUser = Depends(get_current_user),
                      db: AsyncSession = Depends(get_db)):
@@ -405,7 +417,7 @@ async def media_file(agent_id: UUID, media_id: UUID, current_user: AdminUser = D
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="The file is missing from storage.") from None
     return Response(content=data, media_type=m.mime_type, headers={
-        "Content-Disposition": f'inline; filename="{m.filename}"',
+        "Content-Disposition": _inline(m.filename),
         "Cache-Control": "private, max-age=300",
         "X-Content-Type-Options": "nosniff",
     })

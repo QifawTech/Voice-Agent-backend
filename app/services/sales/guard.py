@@ -43,6 +43,8 @@ promise from the business. The assistant has no lookup that could know
 either: bookings and payments are confirmed by a person (or, later, a
 connected system). So such a sentence is always refused, unless it is only
 saying what will happen ("once payment is received, we will confirm").
+"See you on Saturday" is the same promise in friendlier words. It is refused
+unless a person has confirmed a date for this customer.
 
 What this does NOT do: it cannot prove a sentence true. It reads words and
 numbers, mostly in English and Tanglish; a claim written in Tamil script
@@ -244,13 +246,22 @@ _COMMITMENT_RES = (
                r"(?:payment|amount|money|transfer|advance|deposit)\b", re.IGNORECASE),
     re.compile(r"\byou(?:'re| are)\s+(?:now\s+|all\s+)?(?:enrolled|admitted|booked|registered|confirmed)\b", re.IGNORECASE),
 )
+# "See you on Saturday" treats a date the customer asked for as agreed.
+_DAY = (r"(?:mon|tues|wednes|thurs|fri|satur|sun)day|tomorrow|today|tonight|then|there|"
+        r"\d{1,2}(?:st|nd|rd|th)?(?:\s*[:.]\d{2})?\s*(?:am|pm|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)?")
+_SEE_YOU_RE = re.compile(r"\b(?:see|meet|expect|expecting)\s+you\s+(?:all\s+)?(?:on\s+|at\s+|this\s+|next\s+|here\s+)*"
+                         r"(?:the\s+)?(?:" + _DAY + r")\b", re.IGNORECASE)
 # Saying what WILL happen is not a claim that it has.
 _CONDITIONAL = ("once ", "after ", "when ", "if ", "until ", "will be", "can be", "would be", "to confirm",
                 "before ", "as soon as")
 
 
-def commitment_claims(reply: str) -> list[str]:
-    """Sentences that say a booking, order or payment is already confirmed."""
+def commitment_claims(reply: str, *, date_confirmed: bool = False) -> list[str]:
+    """
+    Sentences that say a booking, order or payment is already confirmed.
+    `date_confirmed`: a person has confirmed a date for this customer, so
+    "see you on Saturday" may be true and is let through.
+    """
     out = []
     for seg in (s for s in _SEGMENT_RE.split(reply or "") if s and s.strip()):
         low = seg.casefold()
@@ -261,12 +272,16 @@ def commitment_claims(reply: str) -> list[str]:
             if m:
                 out.append(f"'{m.group(0).strip()}', which only the business can confirm")
                 break
+        else:
+            m = None if date_confirmed else _SEE_YOU_RE.search(seg)
+            if m:
+                out.append(f"'{m.group(0).strip()}', but nobody has confirmed that date")
     return out
 
 
 def check_reply(reply: str, *, allowed_sources: list, tool_results: list | None = None,
                 customer_texts: list[str] | None = None, escalated: bool = False,
-                known_offer_names: list[str] | None = None) -> GuardResult:
+                known_offer_names: list[str] | None = None, date_confirmed: bool = False) -> GuardResult:
     allowed: set[Decimal] = set()
     for source in allowed_sources:
         allowed |= numbers_in(source)
@@ -288,7 +303,7 @@ def check_reply(reply: str, *, allowed_sources: list, tool_results: list | None 
         if n is not None and n.normalize() not in allowed:
             bad.append(f"the time '{m.group(0).strip()}'")
 
-    bad.extend(commitment_claims(reply))
+    bad.extend(commitment_claims(reply, date_confirmed=date_confirmed))
 
     if tool_results is None:
         return GuardResult(not bad, bad)

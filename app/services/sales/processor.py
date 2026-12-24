@@ -87,6 +87,11 @@ STUCK_PROCESSING = timedelta(minutes=5)
 STUCK_AWAITING_AI = timedelta(minutes=2)
 PENDING_GRACE = timedelta(seconds=30)
 MAX_PASSES = 3
+# A message whose handling keeps crashing. The sweeper gives it back every few
+# minutes; without a limit it would come back forever, and if the crash is
+# after the AI answered, every round would pay for the AI again.
+ALONE_AFTER = 3    # tries, then each message is decided on its own
+MAX_TRIES = 8      # tries, then it goes to the owner
 
 
 @dataclass
@@ -256,19 +261,56 @@ async def _one_pass(session_factory, conversation_id, *, sender, redis, llm, now
                 .where(SalesMessage.conversation_id == conversation_id,
                        SalesMessage.direction == "in",
                        SalesMessage.status == INBOUND_PENDING)
-                .values(status=INBOUND_PROCESSING, processing_started_at=now, updated_at=now)
-                .returning(SalesMessage.id)
+                .values(status=INBOUND_PROCESSING, processing_started_at=now, updated_at=now,
+                        attempts=SalesMessage.attempts + 1)
+                .returning(SalesMessage.id, SalesMessage.attempts, SalesMessage.received_at)
             )
-        ).scalars().all()
+        ).all()
         await db.commit()
 
     # ---- 2. decide and record, all or nothing
     if claimed:
-        await _decide_claimed(session_factory, conversation_id, claimed, now=now, report=report)
+        tries = max(c.attempts for c in claimed)
+        if tries <= ALONE_AFTER:
+            await _decide_claimed(session_factory, conversation_id, [c.id for c in claimed], now=now, report=report)
+        else:
+            await _decide_one_by_one(session_factory, conversation_id, claimed, now=now, report=report)
 
     # ---- 3 and 4. the AI, if anything is waiting for it
     return await _answer_with_ai(session_factory, conversation_id, redis=redis, llm=llm, now=now,
                                  report=report)
+
+
+async def _decide_one_by_one(session_factory, conversation_id, claimed, *, now, report) -> None:
+    """
+    These messages were claimed together before and the handling crashed. One
+    of them may be the cause, and a STOP sent after it must not wait behind it:
+    each is decided on its own, and the one that still fails is given up on.
+    """
+    for c in sorted(claimed, key=lambda c: (c.received_at is None, c.received_at or now)):
+        try:
+            await _decide_claimed(session_factory, conversation_id, [c.id], now=now, report=report)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("sales_message_failed", message_id=str(c.id), attempts=c.attempts, error=str(exc))
+            if c.attempts >= MAX_TRIES:
+                await _give_up_on(session_factory, conversation_id, [c.id], now=now, report=report)
+
+
+async def _give_up_on(session_factory, conversation_id, message_ids, *, now, report) -> None:
+    """Stop retrying. The chat waits for the owner, who can read it and answer."""
+    async with session_factory() as db:
+        # The chat first, then its messages: the order every other step uses.
+        conversation, _, _, cfg = await _lock_chat(db, conversation_id)
+        await db.execute(update(SalesMessage).where(SalesMessage.id.in_(message_ids)).values(
+            status=INBOUND_PROCESSED, processed_at=now, updated_at=now,
+            error="Handling this message failed several times, so the assistant stopped trying."))
+        last = await db.get(SalesMessage, message_ids[-1])
+        await _needs_human(db, conversation, "The assistant could not process a message after several tries. "
+                           "Please read it and answer.", now, cfg=cfg, question=(last.body or f"[{last.kind}]")[:500],
+                           code="setup_problem", message_id=last.id)
+        await db.commit()
+    report.flagged += 1
+    logger.error("sales_message_given_up", conversation_id=str(conversation_id), count=len(message_ids))
 
 
 async def _decide_claimed(session_factory, conversation_id, claimed, *, now, report) -> None:
@@ -312,15 +354,6 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                 # assistant would send anyone who writes in.
                 ctx = None
             await _lead_step(db, message, conversation, contact, agent, cfg, state, now)
-            if message.kind != "reaction":
-                # Phase 5: a reply cancels follow-ups that were waiting for one,
-                # and credits the template or broadcast it answers.
-                # A STOP is not a "reply": the opt-out below cancels everything
-                # with its own reason, and it counts as an unsubscribe.
-                await automation.on_customer_message(
-                    db, conversation, message, now,
-                    stopping=message.kind == "text" and is_stop(message.body, cfg.extra_stop_words))
-                payload = message.payload or {}
             msg_cfg = _campaign_cfg(cfg, ctx)
             msg_state = replace(state, campaign_entry=entry and ctx is not None, prefilled=prefilled)
             tapped = None
@@ -333,8 +366,23 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                     tb = await templates.find_button(db, conversation.agent_id, button_id, message.body)
                     if tb:
                         tapped = TappedButton(tb.id, tb.title, tb.action)
+            actions = decide(msg_cfg, msg_state, incoming, tapped)
+            if message.kind != "reaction":
+                # Phase 5: a reply cancels follow-ups that were waiting for one,
+                # and credits the one message it answers. STOP and "stop
+                # promotions" are not replies, whether typed or tapped: they
+                # count as an unsubscribe, against at most one broadcast.
+                kinds = {a.type for a in actions}
+                stopping = "opt_out" in kinds or (message.kind == "text"
+                                                  and is_stop(message.body, cfg.extra_stop_words))
+                leaving = stopping or "marketing_off" in kinds
+                await automation.on_customer_message(db, conversation, message, now, stopping=stopping,
+                                                     credit=not leaving)
+                if leaving:
+                    await automation.credit_unsubscribe(db, conversation, message, now)
+                payload = message.payload or {}
             needs_ai = None
-            for action in decide(msg_cfg, msg_state, incoming, tapped):
+            for action in actions:
                 if action.type == "ask_ai":
                     needs_ai = action
                 elif action.type == "opt_out":
@@ -532,6 +580,15 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
         settings_row = await db.get(SalesSettings, agent_id)
         cfg = read_config(settings_row.config if settings_row else None)
         waiting_ids = [m.id for m in waiting]
+        if max(m.attempts for m in waiting) >= MAX_TRIES:
+            await db.rollback()
+            await _give_up_on(session_factory, conversation_id, waiting_ids, now=now, report=report)
+            return False
+        # Counted, and saved, before the AI is asked: if anything below
+        # crashes, the count is still there for the next try.
+        await db.execute(update(SalesMessage).where(SalesMessage.id.in_(waiting_ids))
+                         .values(attempts=SalesMessage.attempts + 1, updated_at=now))
+        await db.commit()
         anchor_id = waiting[-1].id
         customer_texts = [m.body or "" for m in waiting]
         hints = [(m.payload or {}).get("ai") or {} for m in waiting]
@@ -542,7 +599,9 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
             await db.execute(
                 select(func.count()).select_from(SalesMessage).where(
                     SalesMessage.conversation_id == conversation_id, SalesMessage.direction == "out",
-                    SalesMessage.sender == "ai", SalesMessage.created_at > now - timedelta(hours=24))
+                    # An answer that failed the check still cost an AI run, so
+                    # it counts too; the "limit reached" message does not.
+                    SalesMessage.dedupe_key.like("ai:%"), SalesMessage.created_at > now - timedelta(hours=24))
             )
         ).scalar_one()
 
@@ -650,7 +709,7 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
         if result is None:
             await queue_text(db, body=render(cfg.fallback_message, business_name=cfg.business.name,
                                              customer_name=contact.profile_name),
-                             sender="system", dedupe_key=f"ai:{anchor_id}", now=report.tick(now), **common)
+                             sender="system", dedupe_key=f"cap:{anchor_id}", now=report.tick(now), **common)
             report.queued += 1
             await ask_owner(f"Reached the limit of {cfg.max_ai_replies_per_day} AI replies in 24 hours.",
                             "ai_unavailable")

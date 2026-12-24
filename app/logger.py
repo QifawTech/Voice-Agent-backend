@@ -37,9 +37,19 @@ def setup_logging(debug: bool = False) -> None:
 
     if debug:
         # Development: colored, human-readable output
-        renderer = structlog.dev.ConsoleRenderer(colors=True)
+        #
+        # Tracebacks without the local variables: those hold whatever the code
+        # was working on, such as a customer's message or a saved token.
+        renderer = structlog.dev.ConsoleRenderer(
+            colors=True, exception_formatter=structlog.dev.RichTracebackFormatter(show_locals=False)
+        )
     else:
-        # Production: JSON output for log aggregation
+        # Production: JSON output for log aggregation.
+        #
+        # format_exc_info turns an exception into its traceback text. Without
+        # it the JSON only said "exc_info": true, and the reason for a crash
+        # was lost.
+        shared_processors.append(structlog.processors.format_exc_info)
         renderer = structlog.processors.JSONRenderer()
 
     structlog.configure(
@@ -60,6 +70,10 @@ def setup_logging(debug: bool = False) -> None:
         ],
     )
 
+    # A Windows console may not know a character in the message (Tamil text, the
+    # box lines of a traceback). Write it as an escape instead of losing the line.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(formatter)
 

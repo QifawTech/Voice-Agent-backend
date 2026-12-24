@@ -62,11 +62,14 @@ def _schema(name: str, description: str, properties: dict, required: list[str] |
 
 
 class SalesTools:
-    def __init__(self, db, *, agent_id, cfg: SalesConfig, now: datetime) -> None:
+    def __init__(self, db, *, agent_id, cfg: SalesConfig, now: datetime, campaign=None) -> None:
         self._db = db
         self._agent_id = agent_id  # fixed here; never taken from the AI
         self._cfg = cfg
         self._now = now
+        # The live campaign this chat is in (campaigns.CampaignContext), fixed
+        # here too: the AI cannot name a campaign to unlock its prices.
+        self._campaign = campaign
         self.effects = TurnEffects()
 
     # ------------------------------------------------------------ schemas
@@ -184,7 +187,7 @@ class SalesTools:
             keywords=str(args.get("keywords") or "")[:200] or None,
             kind=args.get("kind"), category=args.get("category"),
             min_price=args.get("min_budget"), max_price=args.get("max_budget"),
-            attributes=attrs or None, now=self._now,
+            attributes=attrs or None, now=self._now, campaign=self._campaign,
         )
         self._remember(res.items)
         out: dict = {"results": res.items}
@@ -201,7 +204,7 @@ class SalesTools:
             qty = max(1, min(int(qty), 1000))
         except (TypeError, ValueError):
             qty = 1
-        offers = await catalog.live_offers(self._db, self._agent_id)
+        offers = await catalog.live_offers(self._db, self._agent_id, self._campaign)
         fact = catalog.offering_fact(o, catalog.quote_for(o, offers, self._now, qty), detail=True)
         photos = (
             await self._db.execute(

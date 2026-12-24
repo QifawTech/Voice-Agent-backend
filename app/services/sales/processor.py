@@ -24,6 +24,14 @@ For one conversation, in this order:
      ask the owner).
   5. Send what is queued (outbound.py).
 
+Campaigns (phase 3, see campaigns.py) slot into step 2: each message is
+checked for this business's campaign codes and ad ids, an arrival is written
+down once, and the chat remembers which campaign this visit belongs to. A
+LIVE campaign then changes the welcome (2), and the AI's instructions and the
+offers it may quote (3 and 4). Its liveness is checked again in step 4 with
+the clock at that moment, so a campaign that ends while the AI is thinking
+does not get its discount sent.
+
 Why this survives a crash at any point
 --------------------------------------
   - After 1: messages sit in `processing`; the sweeper resets them.
@@ -54,10 +62,11 @@ from app.models.sales import (
     OUT_QUEUED,
     SalesContact,
     SalesConversation,
+    SalesAttentionEvent,
     SalesMessage,
     SalesSettings,
 )
-from app.services.sales import catalog, memory
+from app.services.sales import campaigns, catalog, memory
 from app.services.sales.ai import get_llm, run_turn
 from app.services.sales.config import SalesConfig, read_config, render
 from app.services.sales.decision import ChatState, Incoming, TappedButton, decide
@@ -100,6 +109,26 @@ class ProcessReport:
         return now + timedelta(microseconds=self._seq)
 
 
+def _needs_human(db, conversation, reason: str, now: datetime) -> None:
+    """Hand the chat to a person, and keep a dated record of it (for analytics)."""
+    conversation.needs_attention = True
+    conversation.attention_reason = reason
+    db.add(SalesAttentionEvent(agent_id=conversation.agent_id, conversation_id=conversation.id,
+                               campaign_id=conversation.campaign_id, reason=reason[:1000], at=now))
+
+
+def _campaign_cfg(cfg: SalesConfig, ctx) -> SalesConfig:
+    """The business's settings with the campaign's welcome in place of its own."""
+    if ctx is None:
+        return cfg
+    if ctx.welcome_saved_message_id:
+        return cfg.model_copy(update={"welcome_saved_message_id": ctx.welcome_saved_message_id,
+                                      "welcome_message": ctx.welcome_text or cfg.welcome_message})
+    if ctx.welcome_text:
+        return cfg.model_copy(update={"welcome_saved_message_id": "", "welcome_message": ctx.welcome_text})
+    return cfg
+
+
 def _wire_text(wire: dict) -> str | None:
     t = wire.get("type")
     if t == "text":
@@ -122,8 +151,7 @@ async def _queue_fixed(db, action, *, cfg: SalesConfig, conversation, contact, r
         if row is None:
             if action.text:  # a welcome whose saved message was deleted: the welcome text
                 return 1 if await queue_text(db, body=action.text, **common) else 0
-            conversation.needs_attention = True
-            conversation.attention_reason = "A button points at a saved message that was deleted."
+            _needs_human(db, conversation, "A button points at a saved message that was deleted.", now)
             return 0
         media = await media_of(db, conversation.agent_id, row.media_id) if row.media_id else None
         wire, kind, record = build_wire(row, media, business_name=cfg.business.name,
@@ -131,8 +159,7 @@ async def _queue_fixed(db, action, *, cfg: SalesConfig, conversation, contact, r
     elif action.type == "send_media":
         media = await media_of(db, conversation.agent_id, action.media_id)
         if media is None:
-            conversation.needs_attention = True
-            conversation.attention_reason = "A button points at a photo or PDF that was deleted."
+            _needs_human(db, conversation, "A button points at a photo or PDF that was deleted.", now)
             return 0
         caption = render(action.text, business_name=cfg.business.name,
                          customer_name=contact.profile_name) if action.text else None
@@ -239,19 +266,32 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
             opted_out=contact.opted_out_at is not None, customer_name=contact.profile_name,
             last_handled_at=conversation.last_processed_inbound_at, handled_before=handled_before,
         )
+        known_campaigns = await campaigns.agent_campaigns(db, conversation.agent_id)
+        labels = cfg.objective_labels()
+        gap = timedelta(hours=cfg.new_conversation_gap_hours)
 
         for message in messages:
             payload = message.payload or {}
             button_id = payload.get("button_id") or payload.get("button_payload")
             incoming = Incoming(id=str(message.id), kind=message.kind, text=message.body,
                                 received_at=message.received_at or now, button_id=button_id)
+            entry, ctx, prefilled = await _campaign_step(db, message, payload, conversation, contact, state,
+                                                         known_campaigns, labels, gap, now)
+            payload = message.payload or {}
+            if state.opted_out:
+                # She said STOP. Her arrival is still written down, but no
+                # campaign welcome or promotion goes to her: only what the
+                # assistant would send anyone who writes in.
+                ctx = None
+            msg_cfg = _campaign_cfg(cfg, ctx)
+            msg_state = replace(state, campaign_entry=entry and ctx is not None, prefilled=prefilled)
             tapped = None
             if message.kind in ("button", "interactive") and button_id:
                 found = await find_button(db, conversation.agent_id, button_id)
                 if found:
                     tapped = TappedButton(found.id, found.title, found.action)
             needs_ai = None
-            for action in decide(cfg, state, incoming, tapped):
+            for action in decide(msg_cfg, msg_state, incoming, tapped):
                 if action.type == "ask_ai":
                     needs_ai = action
                 elif action.type == "opt_out":
@@ -259,12 +299,22 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                     contact.opt_out_reason = action.reason
                     report.opted_out = True
                     state = replace(state, opted_out=True)
+                    msg_state = replace(msg_state, opted_out=True)
+                elif action.type == "opt_in":
+                    # The customer's own START is consent: record it, with when
+                    # and how, so promotions may resume. The old STOP stays in
+                    # opt_out_reason's history line.
+                    contact.opted_out_at = None
+                    contact.marketing_opt_in_at = now
+                    contact.marketing_opt_in_source = "customer sent START on WhatsApp"
+                    contact.opt_out_reason = f"{contact.opt_out_reason or 'STOP'}; resumed by START {now:%Y-%m-%d}"[:1000]
+                    state = replace(state, opted_out=False)
+                    msg_state = replace(msg_state, opted_out=False)
                 elif action.type == "flag":
-                    conversation.needs_attention = True
-                    conversation.attention_reason = action.reason
+                    _needs_human(db, conversation, action.reason, now)
                     report.flagged += 1
                 else:
-                    report.queued += await _queue_fixed(db, action, cfg=cfg, conversation=conversation,
+                    report.queued += await _queue_fixed(db, action, cfg=msg_cfg, conversation=conversation,
                                                         contact=contact, reply_to_id=message.id, now=now,
                                                         report=report)
             if needs_ai is not None:
@@ -285,6 +335,78 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
         await db.commit()
 
 
+async def _campaign_step(db, message, payload, conversation, contact, state: ChatState, known, labels,
+                         gap: timedelta, now: datetime):
+    """
+    Campaigns for one customer message, under the chat lock.
+
+    Returns (is this a new entry through a live campaign, the live campaign
+    context the reply should use or None, the pre-filled text that counts as
+    a plain greeting). An old poster's unchanged message is still a greeting:
+    it gets the ordinary welcome, not an AI trying to answer "I saw your
+    offer" about an offer that has ended.
+
+      - An ad referral or one of THIS business's codes is written down as a
+        touch, once per message, with the campaign's state when she wrote.
+      - A live campaign becomes the visit's campaign. A repeat of the same
+        code in the same visit is recorded but is not a new enquiry.
+      - No campaign and a long silence: the old visit's campaign is dropped.
+      - The customer's first-ever message sets how they were acquired, once.
+      - Every customer message is stamped with the visit's campaign.
+    """
+    received = message.received_at or now
+    new_by_gap = (state.handled_before == 0 or state.last_handled_at is None
+                  or received - state.last_handled_at >= gap)
+    detection = campaigns.detect(known, message.body, payload.get("referral"))
+    entry = False
+
+    if detection.unknown_code:
+        message.payload = {**payload, "unknown_campaign_code": detection.unknown_code}
+    touch = None
+    if detection.campaign is not None:
+        c = detection.campaign
+        st = campaigns.state(c, received)
+        same_visit = conversation.campaign_id == c.id and not new_by_gap
+        touch = await campaigns.record_touch(
+            db, agent_id=conversation.agent_id, conversation=conversation, contact_id=contact.id,
+            message_id=message.id, detection=detection, campaign_state=st,
+            counts_as_enquiry=st == campaigns.LIVE and not same_visit,
+            contact_was_new=state.handled_before == 0, at=received,
+        )
+        if touch is not None and st == campaigns.LIVE:
+            entry = touch.counts_as_enquiry
+            conversation.campaign_id = c.id
+            if entry:
+                conversation.campaign_entered_at = received
+    if not (touch is not None and touch.campaign_state == campaigns.LIVE) and new_by_gap:
+        conversation.campaign_id = None
+        conversation.campaign_entered_at = None
+
+    if contact.acquisition_source is None and state.handled_before == 0:
+        # Where she came from the first time she ever wrote. A later campaign
+        # never replaces it; the touches keep the later history.
+        contact.acquisition_source = "campaign" if touch is not None else "direct"
+        contact.acquisition_campaign_id = touch.campaign_id if touch is not None else None
+        contact.acquired_at = received
+
+    ctx = await campaigns.context_for(db, conversation.agent_id, conversation.campaign_id, now,
+                                      objective_labels=labels)
+    if ctx is None and conversation.campaign_id is not None:
+        # The visit's campaign ended, was paused or archived since: the chat
+        # carries on with the default assistant, without its offers.
+        conversation.campaign_id = None
+        conversation.campaign_entered_at = None
+        entry = False
+    message.campaign_id = conversation.campaign_id
+    if ctx is not None:
+        prefilled = (ctx.prefilled,)
+    elif detection.campaign is not None:
+        prefilled = (campaigns.prefilled_text(detection.campaign),)
+    else:
+        prefilled = ()
+    return entry, ctx, prefilled
+
+
 async def _awaiting(db, conversation_id, *, lock: bool = False) -> list[SalesMessage]:
     q = (select(SalesMessage)
          .where(SalesMessage.conversation_id == conversation_id, SalesMessage.direction == "in",
@@ -295,11 +417,11 @@ async def _awaiting(db, conversation_id, *, lock: bool = False) -> list[SalesMes
     return list((await db.execute(q)).scalars().all())
 
 
-async def _stale_facts(db, agent_id, offerings: dict[str, dict], now) -> list[str]:
+async def _stale_facts(db, agent_id, offerings: dict[str, dict], now, campaign=None) -> list[str]:
     """Items whose price or availability changed since the AI looked them up."""
     if not offerings:
         return []
-    offers = await catalog.live_offers(db, agent_id)
+    offers = await catalog.live_offers(db, agent_id, campaign)
     changed = []
     for oid, fact in offerings.items():
         o = await catalog.get_offering(db, agent_id, oid)
@@ -341,18 +463,31 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
         ).scalar_one()
 
         result = None
+        agent = await db.get(Agent, agent_id)
+        # No reply could be sent (assistant off, a person has the chat, or
+        # the customer opted out): do not pay for an AI run. Step 4 marks the
+        # messages handled.
+        suppressed = not _active(agent) or conversation.mode != "ai" or contact.opted_out_at is not None
         over_cap = replies_today >= cfg.max_ai_replies_per_day
-        if not over_cap:
+        ctx = await campaigns.context_for(db, agent_id, conversation.campaign_id,
+                                          max(now, datetime.now(timezone.utc)),
+                                          objective_labels=cfg.objective_labels())
+        if not over_cap and not suppressed:
             context, report.context_source = await memory.load_context(db, redis, agent_id, conversation_id)
-            tools = SalesTools(db, agent_id=agent_id, cfg=cfg, now=now)
+            tools = SalesTools(db, agent_id=agent_id, cfg=cfg, now=now, campaign=ctx)
             report.ai_runs += 1
             result = await run_turn(llm=llm or get_llm(), tools=tools, cfg=cfg, context=context,
                                     customer_name=contact.profile_name, customer_texts=customer_texts,
-                                    extra_instructions=extra, fold_in_welcome=fold)
+                                    extra_instructions=extra, fold_in_welcome=fold, campaign=ctx)
             if result.text:
                 # Check before locking, too, so a stale price costs one more AI
                 # run instead of a held lock.
-                changed = await _stale_facts(db, agent_id, result.effects.offerings, now)
+                # The campaign as it is NOW: one that ended while the AI was
+                # thinking no longer gives its discount, so the AI runs again.
+                again = max(now, datetime.now(timezone.utc))
+                ctx_again = await campaigns.context_for(db, agent_id, conversation.campaign_id, again,
+                                                        objective_labels=cfg.objective_labels())
+                changed = await _stale_facts(db, agent_id, result.effects.offerings, again, ctx_again)
                 if changed and report.ai_runs < 2:
                     logger.info("sales_ai_prices_changed_rerun", items=changed)
                     return True
@@ -388,19 +523,33 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
             done()
             await db.commit()
             return False
+        if suppressed:
+            # Replies were off when this pass started and are on again now
+            # (the owner resumed the AI): think again rather than send nothing.
+            await db.rollback()
+            return True
 
         common = dict(agent_id=agent.id, conversation_id=conversation_id, reply_to_id=anchor_id)
         question = " / ".join(t for t in customer_texts if t)[:500] or "(a button tap)"
 
         def ask_owner(reason: str):
-            conversation.needs_attention = True
-            conversation.attention_reason = reason
+            _needs_human(db, conversation, reason, now)
             conversation.open_questions = [*(conversation.open_questions or []),
                                            {"question": question, "reason": reason, "at": now.isoformat()}][-20:]
             report.flagged += 1
             report.escalated = True
 
-        changed = await _stale_facts(db, agent.id, result.effects.offerings, now) if result and result.text else []
+        # The campaign and prices as they are NOW, not when the AI started:
+        # a campaign that ended while it was thinking must not have its
+        # discount sent.
+        check_at = max(now, datetime.now(timezone.utc))
+        ctx_now = await campaigns.context_for(db, agent.id, conversation.campaign_id, check_at,
+                                              objective_labels=cfg.objective_labels())
+        changed = (await _stale_facts(db, agent.id, result.effects.offerings, check_at, ctx_now)
+                   if result and result.text else [])
+        if ctx_now is None and conversation.campaign_id is not None:
+            conversation.campaign_id = None  # it ended, was paused or archived meanwhile
+            conversation.campaign_entered_at = None
         if result is None:
             await queue_text(db, body=render(cfg.fallback_message, business_name=cfg.business.name,
                                              customer_name=contact.profile_name),

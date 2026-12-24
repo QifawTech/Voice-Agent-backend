@@ -20,6 +20,9 @@ from app.models.order_event import OrderEvent
 from app.models.person import Person
 from app.models.reminder import Reminder
 from app.models.sales import (
+    SalesAttentionEvent,
+    SalesCampaign,
+    SalesCampaignTouch,
     SalesContact,
     SalesConversation,
     SalesKnowledge,
@@ -66,4 +69,7 @@ __all__ = [
     "SalesOffer",
     "SalesMedia",
     "SalesSavedMessage",
+    "SalesCampaign",
+    "SalesCampaignTouch",
+    "SalesAttentionEvent",
 ]

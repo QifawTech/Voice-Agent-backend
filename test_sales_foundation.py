@@ -164,6 +164,18 @@ def test_decisions():
     check("STOP: opt out, then one confirmation", types(a) == ["opt_out", "send_text"], types(a))
     check("STOP twice: nothing more is sent",
           decide(cfg, state(opted_out=True, handled_before=1, last_handled_at=NOW), msg("stop")) == [])
+    stopped = state(opted_out=True, handled_before=2, last_handled_at=NOW - timedelta(days=30))
+    a = decide(cfg, stopped, msg("Hi"))
+    check("after STOP, 'Hi' gets no welcome: a person is told instead (support, not marketing)",
+          types(a) == ["flag"] and "opting out" in a[0].reason, types(a))
+    check("after STOP, a question does not go to the AI", types(decide(cfg, stopped, msg("price of blue saree?")))
+          == ["flag"])
+    check("after STOP, in human mode: nothing (the owner already has the chat)",
+          decide(cfg, state(opted_out=True, mode="human", handled_before=2, last_handled_at=NOW), msg("hi")) == [])
+    a = decide(cfg, stopped, msg("START"))
+    check("START: opt back in, with one confirmation", types(a) == ["opt_in", "send_text"], types(a))
+    check("'start' inside a sentence does not opt back in",
+          types(decide(cfg, stopped, msg("when does the sale start?"))) == ["flag"])
     check("Tamil STOP works", is_stop("நிறுத்து"))
     check("'cancel' alone is NOT an opt-out in a sales chat", not is_stop("cancel"))
     check("'I will stop by on Saturday' is not an opt-out", not is_stop("I will stop by on Saturday"))

@@ -346,6 +346,18 @@ async def seed() -> dict:
             cfg["business"] = {"name": b["name"], "category": b["preset"].replace("_", " ")}
             db.add(SalesSettings(agent_id=agent.id, config=cfg))
             agents[b["slug"]] = agent.id
+            if b["slug"] == "kanchi-silks-demo":
+                # A pretend number, so campaign links and QR codes can be shown.
+                # Test values only: nothing here can reach Meta (testenv blocks
+                # the network, and the simulator records instead of sending).
+                from app.models.channel_setting import ChannelSetting
+                from app.services.channel_settings import apply_update
+
+                row = ChannelSetting(agent_id=agent.id, channel="whatsapp", config={}, is_enabled=True)
+                apply_update(row, is_enabled=True, values={"phone_number_id": "demo-kanchi-silks",
+                                                           "display_number": "+91 90000 00001",
+                                                           "access_token": "demo-only-not-a-token"})
+                db.add(row)
         await db.commit()
         account_id = acc.id
 

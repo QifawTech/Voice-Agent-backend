@@ -95,18 +95,33 @@ def _fts_or(column, words: list[str]):
 # ---------------------------------------------------------------- offers
 
 
-async def live_offers(db, agent_id) -> list[OfferRule]:
+async def live_offers(db, agent_id, campaign=None) -> list[OfferRule]:
+    """
+    The offers that may apply to this customer.
+
+    An everyday offer applies to everyone. A campaign-only offer applies only
+    when `campaign` (a live CampaignContext from campaigns.py) lists it, and
+    then only inside BOTH date ranges: Priya cannot keep the Diwali price a
+    day after the Diwali campaign ends, even if the offer itself runs longer.
+    With no campaign, campaign-only offers do not exist for this customer.
+    """
     rows = (
         await db.execute(
             select(SalesOffer).where(SalesOffer.agent_id == agent_id, SalesOffer.is_active.is_(True))
         )
     ).scalars().all()
-    return [
-        OfferRule(id=str(r.id), name=r.name, discount_type=r.discount_type, value=r.value,
-                  applies_to=r.applies_to or {}, starts_at=r.starts_at, ends_at=r.ends_at,
-                  is_active=r.is_active)
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        starts, ends = r.starts_at, r.ends_at
+        if r.campaign_only:
+            if campaign is None or str(r.id) not in campaign.offer_ids:
+                continue
+            starts = max(starts, campaign.starts_at) if starts else campaign.starts_at
+            ends = min(ends, campaign.ends_at) if ends else campaign.ends_at
+        out.append(OfferRule(id=str(r.id), name=r.name, discount_type=r.discount_type, value=r.value,
+                             applies_to=r.applies_to or {}, starts_at=starts, ends_at=ends,
+                             is_active=r.is_active))
+    return out
 
 
 def quote_for(o: SalesOffering, offers: list[OfferRule], now: datetime, quantity: int = 1) -> Quote:
@@ -183,6 +198,7 @@ async def search_offerings(
     include_unavailable: bool = False,
     now: datetime,
     limit: int = MAX_RESULTS,
+    campaign=None,
 ) -> SearchResult:
     base = select(SalesOffering).where(SalesOffering.agent_id == agent_id,
                                        SalesOffering.is_active.is_(True))
@@ -200,7 +216,7 @@ async def search_offerings(
     # match every word does the search widen to items matching SOME of the
     # words, and the result says so, so the assistant can say "not exactly,
     # but...". Filters (budget, attributes, stock) apply at every step.
-    offers = await live_offers(db, agent_id)
+    offers = await live_offers(db, agent_id, campaign)
     lo = _dec(min_price)
     hi = _dec(max_price)
     cap = max(1, min(limit, MAX_RESULTS))

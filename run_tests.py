@@ -38,6 +38,7 @@ SUITES = [
     "test_sales_foundation.py",
     "test_sales_pipeline.py",
     "test_sales_phase2.py",
+    "test_sales_campaigns.py",
 ]
 
 

@@ -204,6 +204,10 @@ async def list_conversations(
             .limit(max(1, min(limit, 200)))
         )
     ).all()
+    from app.models.sales import SalesCampaign
+
+    names = dict((await db.execute(select(SalesCampaign.id, SalesCampaign.name)
+                                   .where(SalesCampaign.agent_id == agent.id))).all())
     return [
         ConversationView(
             id=c.id, contact_id=p.id, customer_number=p.wa_id, customer_name=p.profile_name,
@@ -212,6 +216,8 @@ async def list_conversations(
             unread_count=c.unread_count, last_inbound_at=c.last_inbound_at,
             last_outbound_at=c.last_outbound_at,
             window_open=window_open(c.last_inbound_at, now), updated_at=c.updated_at,
+            campaign_id=c.campaign_id, campaign_name=names.get(c.campaign_id),
+            acquisition_source=p.acquisition_source, acquisition_campaign_id=p.acquisition_campaign_id,
         )
         for c, p in rows
     ]
@@ -262,6 +268,10 @@ def _simulated_value(phone_number_id: str, req: SimulateRequest, now: datetime) 
     else:
         message["type"] = "text"
         message["text"] = {"body": req.text or ""}
+    if req.ad_id:
+        # The shape Meta uses for a click-to-WhatsApp ad.
+        message["referral"] = {"source_type": "ad", "source_id": req.ad_id,
+                               "source_url": "https://example.test/simulated-ad", "headline": "Simulated ad"}
     value = {
         "messaging_product": "whatsapp",
         "metadata": {"phone_number_id": phone_number_id},

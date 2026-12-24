@@ -274,7 +274,8 @@ def _fview(f: SalesOffer) -> OfferView:
                      f.is_active)
     return OfferView(id=f.id, name=f.name, discount_type=f.discount_type, value=f.value,
                      applies_to=f.applies_to or {}, starts_at=f.starts_at, ends_at=f.ends_at,
-                     is_active=f.is_active, live_now=rule.live(_now()), updated_at=f.updated_at)
+                     is_active=f.is_active, campaign_only=f.campaign_only, live_now=rule.live(_now()),
+                     updated_at=f.updated_at)
 
 
 def _check_offer(payload: OfferIn) -> None:
@@ -487,6 +488,14 @@ async def delete_saved(agent_id: UUID, saved_id: UUID, current_user: AdminUser =
     if cfg.welcome_saved_message_id == str(row.id):
         raise HTTPException(status_code=409, detail="This is the welcome message. Choose another welcome "
                                                     "in Sales settings first.")
+    from app.models.sales import SalesCampaign
+
+    used_by = (await db.execute(select(SalesCampaign.name).where(
+        SalesCampaign.agent_id == agent.id, SalesCampaign.welcome_saved_message_id == row.id,
+        SalesCampaign.archived_at.is_(None)))).scalars().first()
+    if used_by:
+        raise HTTPException(status_code=409, detail=f"The campaign “{used_by}” greets customers with this "
+                                                    "message. Choose another welcome for it first.")
     await db.delete(row)
     await db.commit()
     return Response(status_code=204)

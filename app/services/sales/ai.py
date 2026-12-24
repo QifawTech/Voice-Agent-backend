@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from app.logger import get_logger
+from app.services.sales.campaigns import CampaignContext, prompt_lines
 from app.services.sales.config import SalesConfig
 from app.services.sales.guard import GuardResult, check_reply
 from app.services.sales.tools import SalesTools, TurnEffects
@@ -73,7 +74,7 @@ def set_llm(llm: LLM | None) -> None:
 
 
 def sales_prompt(cfg: SalesConfig, *, customer_name: str | None, extra_instructions: str | None,
-                 fold_in_welcome: bool) -> str:
+                 fold_in_welcome: bool, campaign: CampaignContext | None = None) -> str:
     b = cfg.business
     lines = [
         f"You are the WhatsApp assistant of {b.name or 'this business'}"
@@ -116,6 +117,10 @@ def sales_prompt(cfg: SalesConfig, *, customer_name: str | None, extra_instructi
     if cfg.instructions:
         lines += ["", "The owner's own instructions (follow unless they break a HARD RULE):",
                   cfg.instructions]
+    if campaign is not None:
+        # After the owner's own instructions, so a campaign can narrow them but
+        # every HARD RULE above still wins.
+        lines += prompt_lines(campaign)
     if extra_instructions:
         lines += ["", f"For this reply: {extra_instructions}"]
     if fold_in_welcome:
@@ -180,9 +185,10 @@ async def run_turn(
     customer_texts: list[str],
     extra_instructions: str | None = None,
     fold_in_welcome: bool = False,
+    campaign: CampaignContext | None = None,
 ) -> TurnResult:
     system = sales_prompt(cfg, customer_name=customer_name, extra_instructions=extra_instructions,
-                          fold_in_welcome=fold_in_welcome)
+                          fold_in_welcome=fold_in_welcome, campaign=campaign)
     base = [{"role": "system", "content": system}]
     if context.get("summary"):
         base.append({"role": "system", "content": "Earlier in this chat: " + context["summary"]})

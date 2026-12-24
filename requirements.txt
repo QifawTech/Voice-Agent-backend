@@ -75,3 +75,9 @@ aiosmtplib==3.0.2
 # container's own disk is wiped on every deploy. Imported only when S3 is in
 # use. Pinned to the version the mocked-S3 tests ran against (16 Dec 2026).
 boto3==1.43.40
+
+# ---- Sales Assistant: campaign QR codes ----
+# Draws the QR code for a campaign's WhatsApp link on our own server, so no
+# outside QR service sees or rewrites the link. Pure Python, no other
+# dependencies, BSD licence. Added 17 Dec 2026 (phase 3), pending approval.
+segno==1.6.6

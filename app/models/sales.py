@@ -146,6 +146,18 @@ class SalesContact(Base):
     )
     marketing_opt_in_source: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
+    # How this customer first reached the business: "campaign" (with which
+    # one) or "direct". Written once, on their first message, and never
+    # overwritten by a later campaign. None: they wrote before campaigns
+    # existed and nobody knows.
+    acquisition_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    acquisition_campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_campaigns.id", ondelete="SET NULL", use_alter=True,
+                                       name="fk_sales_contacts_acquisition_campaign"),
+        nullable=True,
+    )
+    acquired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, nullable=False
     )
@@ -194,6 +206,15 @@ class SalesConversation(Base):
 
     # The click-to-WhatsApp ad that brought them, exactly as Meta sent it.
     referral: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # The campaign this visit belongs to: set when the customer arrives through
+    # a live campaign, cleared when they come back after a long silence
+    # without one. Its offers and instructions apply only while it is live.
+    campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_campaigns.id", ondelete="SET NULL", use_alter=True,
+                                       name="fk_sales_conversations_campaign"),
+        nullable=True,
+    )
+    campaign_entered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # The 24-hour customer service window is measured from THEIR last message,
     # never ours: last_inbound_at is the clock.
@@ -276,6 +297,13 @@ class SalesMessage(Base):
     # crash cannot queue a second welcome.
     dedupe_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
     reply_to_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # Customer messages only: the campaign the chat was in when it arrived.
+    # Replies are counted through reply_to_id.
+    campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_campaigns.id", ondelete="SET NULL", use_alter=True,
+                                       name="fk_sales_messages_campaign"),
+        nullable=True,
+    )
 
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     next_attempt_at: Mapped[datetime | None] = mapped_column(
@@ -310,6 +338,7 @@ class SalesMessage(Base):
         Index("ix_sales_messages_conversation_created", "conversation_id", "created_at"),
         Index("ix_sales_messages_status", "direction", "status"),
         Index("ix_sales_messages_agent", "agent_id"),
+        Index("ix_sales_messages_campaign", "agent_id", "campaign_id"),
     )
 
 
@@ -400,6 +429,9 @@ class SalesOffer(Base):
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Only for customers who arrived through a live campaign that lists this
+    # offer (phase 3). False: everyone gets it, as before.
+    campaign_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
@@ -463,3 +495,141 @@ class SalesSavedMessage(Base):
     )
 
     __table_args__ = (UniqueConstraint("agent_id", "name", name="uq_sales_saved_messages_agent_name"),)
+
+
+# ================================================================ phase 3: campaigns
+#
+# The problem: Kanchi Silks runs a Diwali Instagram ad, a poster in the shop
+# and a "new arrivals" post on its website. Customers from all three end up in
+# the same WhatsApp chat. Without campaigns the owner cannot tell which one
+# brought Priya, cannot greet ad customers with the ad's own offer, and cannot
+# see which campaign is worth paying for again.
+#
+# A campaign is a named entry door with a short code ("DIW25"). Its WhatsApp
+# link pre-fills a message containing the code, and its ad can be recognised
+# from Meta's referral data. Every customer message that arrives through a
+# door is written down as a touch, once, so redelivered webhooks cannot count
+# twice and the first door a customer used is never overwritten.
+
+CAMPAIGN_SOURCES = ("instagram_ad", "facebook_ad", "website", "poster", "social_post", "other")
+
+
+class SalesCampaign(Base):
+    """One campaign of one business. Nothing in it names an industry."""
+
+    __tablename__ = "sales_campaigns"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Upper case, letters and digits ("DIW25"). Unique per business only: two
+    # shops may both run "DIW25", and each only ever looks up its own.
+    code: Mapped[str] = mapped_column(String(20), nullable=False)
+    # A key from the business's own list (SalesConfig.campaign_objectives).
+    objective: Mapped[str] = mapped_column(String(40), nullable=False)
+    # Where the campaign runs (CAMPAIGN_SOURCES) and the owner's own note.
+    source: Mapped[str] = mapped_column(String(40), nullable=False, default="other")
+    source_detail: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    # Meta ad or post ids whose click-to-WhatsApp referral means this campaign.
+    ad_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Kept forever once a customer has arrived through it, so history stays
+    # true. Archived campaigns are hidden from the default list.
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # What the customer's WhatsApp is pre-filled with. Always carries the code.
+    prefilled_message: Mapped[str] = mapped_column(String(500), nullable=False)
+    # The greeting for customers arriving through this campaign: a saved
+    # message (with its buttons), else this text, else the business welcome.
+    welcome_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    welcome_saved_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_saved_messages.id", ondelete="SET NULL"), nullable=True
+    )
+    # Ids of this business's offerings and offers. Checked on save; read with
+    # the agent filter, so a stale id simply matches nothing.
+    offering_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    offer_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # The owner's extra guidance for the AI. Sits below the hard rules.
+    ai_instructions: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("agent_id", "code", name="uq_sales_campaigns_agent_code"),
+        Index("ix_sales_campaigns_agent", "agent_id", "is_active"),
+    )
+
+
+class SalesCampaignTouch(Base):
+    """
+    One customer message that arrived through a campaign.
+
+    Unique per message: Meta redelivering the same message, or a worker
+    handling it twice after a crash, cannot write a second touch.
+    """
+
+    __tablename__ = "sales_campaign_touches"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
+    )
+    # No ON DELETE: a campaign with touches cannot be deleted, only archived.
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_campaigns.id"), nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    contact_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_contacts.id", ondelete="CASCADE"), nullable=False
+    )
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_messages.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    method: Mapped[str] = mapped_column(String(20), nullable=False)  # code | ad_referral
+    matched: Mapped[str] = mapped_column(String(160), nullable=False)
+    # The campaign's state when the customer wrote: live, not_started,
+    # expired, inactive or archived. Only "live" changes the conversation.
+    campaign_state: Mapped[str] = mapped_column(String(20), nullable=False)
+    # A new entry through this campaign, not a repeat inside the same visit.
+    counts_as_enquiry: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # The customer had never written to this business before this message.
+    contact_was_new: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_sales_campaign_touches_campaign", "agent_id", "campaign_id", "at"),)
+
+
+class SalesAttentionEvent(Base):
+    """
+    Each time a chat was handed to a person. `needs_attention` on the
+    conversation only says "now"; this says "when, why, and during which
+    campaign", so analytics can count it after the owner has dealt with it.
+    """
+
+    __tablename__ = "sales_attention_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_campaigns.id", ondelete="SET NULL"), nullable=True
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_sales_attention_events_agent", "agent_id", "campaign_id", "at"),)

@@ -46,6 +46,12 @@ class ConversationView(BaseModel):
     last_outbound_at: datetime | None
     window_open: bool
     updated_at: datetime
+    # Phase 3: the campaign of the current visit, and how the customer first
+    # reached the business ("campaign", "direct", or None if not known).
+    campaign_id: UUID | None = None
+    campaign_name: str | None = None
+    acquisition_source: str | None = None
+    acquisition_campaign_id: UUID | None = None
 
 
 class MessageView(BaseModel):
@@ -79,6 +85,9 @@ class SimulateRequest(BaseModel):
     # Which pretend customer: digits only. Use a new one for a fresh chat.
     customer: str = Field(default="1", max_length=12)
     customer_name: str | None = Field(default="Test customer", max_length=60)
+    # Pretend the customer tapped a click-to-WhatsApp ad: the ad or post id
+    # Meta would put in the message's referral (phase 3, campaigns).
+    ad_id: str | None = Field(default=None, max_length=100)
 
     @field_validator("customer")
     @classmethod
@@ -161,6 +170,8 @@ class OfferIn(BaseModel):
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     is_active: bool = True
+    # Only for customers who came through a live campaign listing this offer.
+    campaign_only: bool = False
 
 
 class OfferView(OfferIn):
@@ -195,3 +206,84 @@ class SavedMessagePreview(BaseModel):
     buttons: list[dict]
     media: dict | None
     wire: dict
+
+
+# ---------------------------------------------------------------- phase 3: campaigns
+
+
+class CampaignIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    code: str = Field(min_length=3, max_length=20)
+    objective: str = Field(min_length=1, max_length=40)
+    source: str = Field(default="other", max_length=40)
+    source_detail: str = Field(default="", max_length=300)
+    ad_ids: list[str] = Field(default_factory=list, max_length=50)
+    starts_at: datetime
+    ends_at: datetime
+    is_active: bool = True
+    prefilled_message: str = Field(min_length=1, max_length=480)
+    welcome_text: str = Field(default="", max_length=1024)
+    welcome_saved_message_id: UUID | None = None
+    offering_ids: list[UUID] = Field(default_factory=list, max_length=50)
+    offer_ids: list[UUID] = Field(default_factory=list, max_length=20)
+    ai_instructions: str = Field(default="", max_length=2000)
+
+
+class CampaignView(BaseModel):
+    id: UUID
+    name: str
+    description: str
+    code: str
+    objective: str
+    objective_label: str
+    source: str
+    source_detail: str
+    ad_ids: list[str]
+    starts_at: datetime
+    ends_at: datetime
+    is_active: bool
+    archived_at: datetime | None
+    state: str  # live | not_started | expired | inactive | archived
+    prefilled_message: str
+    welcome_text: str
+    welcome_saved_message_id: UUID | None
+    offering_ids: list[UUID]
+    offer_ids: list[UUID]
+    ai_instructions: str
+    enquiries: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class CampaignLink(BaseModel):
+    ready: bool
+    reason: str | None = None
+    number: str | None = None
+    prefilled_text: str
+    url: str | None = None
+
+
+class CampaignStats(BaseModel):
+    campaign_id: UUID | None
+    name: str
+    code: str | None
+    state: str | None
+    enquiries: int
+    unique_customers: int
+    new_customers: int
+    returning_customers: int
+    engaged_conversations: int
+    messages_from_customers: int
+    replies_sent: int
+    needed_human: int
+    ignored_arrivals: int
+
+
+class CampaignAnalytics(BaseModel):
+    since: datetime | None
+    until: datetime | None
+    definitions: dict[str, str]
+    campaigns: list[CampaignStats]
+    not_from_campaigns: CampaignStats
+    note: str

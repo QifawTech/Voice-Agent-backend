@@ -57,6 +57,16 @@ SALES_STOP_WORDS = frozenset(STOP_WORDS - {"cancel", "end", "quit"}) | {
     "unsubscribe me",
 }
 
+# The whole message, to undo STOP. Only the customer can do this: it is their
+# consent, written by them, so promotions may resume. Nothing else resumes them.
+SALES_START_WORDS = frozenset({"start", "unstop", "subscribe", "resume messages"})
+
+# What an opted-out customer's message means. STOP is a marketing opt-out:
+# no automatic replies, no welcome, no offers, no AI. But they may still need
+# help ("Write to us any time"), so a person sees it and can answer by hand.
+OPTED_OUT_SUPPORT = ("Wrote in after opting out (STOP). Only a person should reply, and not with promotions. "
+                     "They can send START to receive messages again.")
+
 # Words that are only a greeting in the languages the platform serves. Matched
 # against the whole message, after punctuation and emoji are removed.
 GREETINGS = frozenset({
@@ -83,6 +93,11 @@ def is_stop(text: str | None, extra: list[str] | tuple[str, ...] = ()) -> bool:
     if not cleaned:
         return False
     return cleaned in SALES_STOP_WORDS or cleaned in {_clean(w) for w in extra}
+
+
+def is_start(text: str | None) -> bool:
+    """Whether the whole message asks to receive messages again."""
+    return _clean(text) in SALES_START_WORDS
 
 
 def looks_like_greeting(text: str | None, prefilled: list[str] | tuple[str, ...] = ()) -> bool:
@@ -133,6 +148,12 @@ class ChatState:
     last_handled_at: datetime | None
     # Customer messages in this chat already handled (0 for a brand new chat).
     handled_before: int
+    # Phase 3. This message is a new arrival through a live campaign: it is
+    # greeted like a new conversation, with the campaign's welcome (the
+    # processor passes a config whose welcome is the campaign's).
+    campaign_entry: bool = False
+    # The campaign link's pre-filled text: sent unchanged, it is a greeting.
+    prefilled: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -158,6 +179,8 @@ class Action:
 
 
 def is_new_conversation(cfg: SalesConfig, state: ChatState, msg: Incoming) -> bool:
+    if state.campaign_entry:
+        return True
     if state.handled_before == 0 or state.last_handled_at is None:
         return True
     return msg.received_at - state.last_handled_at >= timedelta(hours=cfg.new_conversation_gap_hours)
@@ -232,6 +255,16 @@ def decide(cfg: SalesConfig, state: ChatState, msg: Incoming, button: TappedButt
                                   dedupe_key=f"stop:{msg.id}"))
         return actions
 
+    if state.opted_out:
+        if msg.kind == "text" and is_start(msg.text):
+            out = [Action("opt_in", reason="Sent START on WhatsApp")]
+            if cfg.start_reply:
+                out.append(Action("send_text", text=_fill(cfg, state, cfg.start_reply), dedupe_key=f"start:{msg.id}"))
+            return out
+        # Support, not marketing: nothing automatic goes out, and the AI is
+        # not run (its answer could never be sent). A person is told.
+        return [] if state.mode == "human" else [Action("flag", reason=OPTED_OUT_SUPPORT)]
+
     if state.mode == "human":
         return []
 
@@ -254,7 +287,7 @@ def decide(cfg: SalesConfig, state: ChatState, msg: Incoming, button: TappedButt
                                   dedupe_key=f"fallback:{msg.id}"))
         return actions
 
-    if new and looks_like_greeting(msg.text):
+    if new and looks_like_greeting(msg.text, state.prefilled):
         return [_welcome(cfg, state, msg)]
     if new and not cfg.ai_enabled:
         return [_welcome(cfg, state, msg), Action("flag", reason="Asked something and is waiting for an answer.")]

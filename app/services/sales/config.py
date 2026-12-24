@@ -112,6 +112,29 @@ class QualificationRule(BaseModel):
     all: list[Condition] = Field(min_length=1, max_length=10)
 
 
+class ObjectiveDef(BaseModel):
+    """One goal a campaign can have, in this business's own words."""
+
+    key: str
+    label: str = Field(min_length=1, max_length=80)
+
+    @field_validator("key")
+    @classmethod
+    def _key(cls, v: str) -> str:
+        return _check_key(v, "campaign objective")
+
+
+# Goals any business can have. A college may add "admissions", a builder
+# "site_visits": they are the owner's words, not the engine's.
+_DEFAULT_OBJECTIVES = (
+    ObjectiveDef(key="enquiries", label="Get enquiries"),
+    ObjectiveDef(key="promote_offer", label="Promote an offer"),
+    ObjectiveDef(key="launch", label="Launch something new"),
+    ObjectiveDef(key="bookings", label="Get bookings, visits or appointments"),
+    ObjectiveDef(key="re_engage", label="Bring back past customers"),
+)
+
+
 class Business(BaseModel):
     name: str = Field(default="", max_length=120)
     category: str = Field(default="", max_length=80)
@@ -124,6 +147,9 @@ class Business(BaseModel):
 DEFAULT_WELCOME = "Hello{customer_name_comma}! Thanks for messaging {business_name}. How can we help you today?"
 DEFAULT_FALLBACK = "Thanks for your message! Someone from {business_name} will reply to you shortly."
 DEFAULT_ESCALATION = "Let me check that with the team at {business_name} and get back to you."
+DEFAULT_START_REPLY = (
+    "Welcome back! You'll get messages from {business_name} again. Reply STOP any time to stop."
+)
 DEFAULT_STOP_REPLY = (
     "You won't get any more messages from {business_name}. "
     "Write to us any time if you need anything."
@@ -140,6 +166,8 @@ class SalesConfig(BaseModel):
 
     welcome_message: str = Field(default=DEFAULT_WELCOME, min_length=1, max_length=1024)
     stop_reply: str = Field(default=DEFAULT_STOP_REPLY, max_length=1024)
+    # Sent when an opted-out customer writes START. Empty: no reply.
+    start_reply: str = Field(default=DEFAULT_START_REPLY, max_length=1024)
     # Extra words that mean STOP for this business, on top of the built-in
     # list (STOP, UNSUBSCRIBE, and their Tamil forms).
     extra_stop_words: list[str] = Field(default_factory=list, max_length=20)
@@ -165,8 +193,12 @@ class SalesConfig(BaseModel):
     lead_fields: list[FieldDef] = Field(default_factory=list, max_length=30)
     pipeline_stages: list[StageDef] = Field(default_factory=lambda: list(_DEFAULT_STAGES))
     qualification_rules: list[QualificationRule] = Field(default_factory=list, max_length=20)
+    # What a campaign can be for (phase 3). Stored per business.
+    campaign_objectives: list[ObjectiveDef] = Field(
+        default_factory=lambda: list(_DEFAULT_OBJECTIVES), min_length=1, max_length=20
+    )
 
-    @field_validator("welcome_message", "stop_reply", "instructions", "tone",
+    @field_validator("welcome_message", "stop_reply", "start_reply", "instructions", "tone",
                      "fallback_message", "escalation_message", "welcome_saved_message_id")
     @classmethod
     def _strip(cls, v: str) -> str:
@@ -176,6 +208,7 @@ class SalesConfig(BaseModel):
     def _consistent(self) -> "SalesConfig":
         _unique([f.key for f in self.lead_fields], "lead field")
         _unique([f.key for f in self.offering_attributes], "offering attribute")
+        _unique([o.key for o in self.campaign_objectives], "campaign objective")
         stage_keys = [s.key for s in self.pipeline_stages]
         _unique(stage_keys, "stage")
         kinds = {s.kind for s in self.pipeline_stages}
@@ -202,6 +235,9 @@ class SalesConfig(BaseModel):
 
     def first_stage(self) -> str:
         return next(s.key for s in self.pipeline_stages if s.kind == "open")
+
+    def objective_labels(self) -> dict[str, str]:
+        return {o.key: o.label for o in self.campaign_objectives}
 
 
 def _unique(keys: list[str], what: str) -> None:

@@ -34,10 +34,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
 
-# The three agent types at launch. Stored as a plain string rather than a
-# Postgres ENUM: adding a fourth vertical should be a code change, not a
-# migration that locks the table.
-AGENT_TYPES = ("restaurant", "nudge", "vasool")
+# The agent types. Stored as a plain string rather than a Postgres ENUM:
+# adding a vertical (as "sales" was) is a code change, not a migration that
+# locks the table.
+AGENT_TYPES = ("restaurant", "nudge", "vasool", "sales")
 
 
 class Agent(Base):
@@ -63,7 +63,7 @@ class Agent(Base):
     # ---- Identity ----
     type: Mapped[str] = mapped_column(
         String(30), nullable=False
-    )  # "restaurant" | "nudge" | "vasool"
+    )  # "restaurant" | "nudge" | "vasool" | "sales"
     name: Mapped[str] = mapped_column(String(255), nullable=False)
 
     # Unique per account, not globally: two unrelated accounts may both have a

@@ -1,0 +1,34 @@
+{
+  "title": "Education",
+  "for": "A school, tuition centre, coaching institute or course provider.",
+  "config": {
+    "offering_kinds": ["course", "batch"],
+    "offering_attributes": [
+      {"key": "mode", "label": "Mode", "type": "choice", "options": ["Classroom", "Online", "Hybrid"]},
+      {"key": "duration_weeks", "label": "Duration (weeks)", "type": "number"},
+      {"key": "grade", "label": "For grade / level", "type": "text"}
+    ],
+    "lead_fields": [
+      {"key": "course_interest", "label": "Course", "type": "text",
+       "description_for_ai": "The course or subject they ask about.", "required_to_qualify": true},
+      {"key": "student_level", "label": "Student's grade / level", "type": "text",
+       "description_for_ai": "The student's class, grade or level."},
+      {"key": "mode", "label": "Preferred mode", "type": "choice",
+       "options": ["Classroom", "Online", "Hybrid"],
+       "description_for_ai": "How they want to attend."},
+      {"key": "demo_class_date", "label": "Demo class", "type": "date",
+       "description_for_ai": "The day they agree to attend a demo class."}
+    ],
+    "pipeline_stages": [
+      {"key": "new", "label": "New", "kind": "open"},
+      {"key": "interested", "label": "Interested", "kind": "open"},
+      {"key": "demo_booked", "label": "Demo class booked", "kind": "open"},
+      {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
+      {"key": "enrolled", "label": "Enrolled", "kind": "won", "ai_may_set": false},
+      {"key": "lost", "label": "Lost", "kind": "lost", "ai_may_set": false}
+    ],
+    "qualification_rules": [
+      {"stage": "demo_booked", "all": [{"field": "demo_class_date", "op": "present"}]}
+    ]
+  }
+}

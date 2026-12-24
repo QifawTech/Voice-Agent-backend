@@ -22,10 +22,20 @@ Three refusals, in order:
      normal rather than exceptional. Every message id is remembered in Redis
      for a day, so a redelivered tap does not snooze a reminder twice.
 
+Which business a message is for (added for the Sales Assistant)
+---------------------------------------------------------------
+Every change in a delivery names the business number it is for. Each change
+is checked on its own: the agent that saved that number must be the one whose
+Meta app signed the delivery (or the platform's app, if the agent has no app
+secret of its own). Changes for a sales agent's number go to the Sales
+Assistant; everything else goes to the reminder handling below, unchanged.
+See services/sales/routing.py.
+
 Why it always answers 200
 -------------------------
 Once the signature checks out, this endpoint returns 200 whatever happens
-inside it. A non-200 makes Meta retry the same payload for hours and, if it
+inside it — with one exception: a sales customer's message that cannot be
+saved gets a 503, so Meta sends it again instead of it being lost. A non-200 makes Meta retry the same payload for hours and, if it
 keeps failing, disable the subscription for the whole app — taking every
 account's inbound messages down because one reminder row was odd. Failures are
 logged and swallowed.
@@ -40,15 +50,30 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 
 from app.config import get_settings
 from app.database import get_db
 from app.logger import get_logger
+from app.models.agent import Agent
+from app.models.channel_setting import ChannelSetting
 from app.models.occurrence import TERMINAL_STATUSES, Occurrence
 from app.models.person import Person
 from app.models.reminder import Reminder
 from app.redis_client import get_redis_sync
+from app.services.channel_settings import read_secrets, webhook_secrets
 from app.services.reminder_engine import ReminderEngine
+from app.services.sales import queue as sales_queue
+from app.services.sales.inbound import ingest_change
+from app.services.sales.routing import (
+    NumberOwner,
+    authorize_account_change,
+    authorize_change,
+    matched_secrets,
+    phone_number_id_of,
+)
+from app.services.tap_replies import friendly_time, send_reply
+from app.services.whatsapp_approvals import TEMPLATE_FIELDS, apply_webhook_change
 from app.services.whatsapp_templates import is_stop_word, parse_payload
 
 logger = get_logger(__name__)
@@ -85,6 +110,24 @@ def signature_ok(body: bytes, header: str | None, secret: str) -> bool:
     return hmac.compare_digest(expected, received)
 
 
+async def _secrets(db: AsyncSession) -> tuple[list[str], list[str]]:
+    """
+    The platform's verify token and app secret, plus any agent's own.
+
+    An agent that sends from its own WhatsApp number may point its own Meta
+    app at this webhook. Meta then signs with that app's secret, not ours.
+    """
+    rows = (
+        await db.execute(
+            select(ChannelSetting).where(
+                ChannelSetting.channel == "whatsapp",
+                ChannelSetting.is_enabled.is_(True),
+            )
+        )
+    ).scalars().all()
+    return webhook_secrets(list(rows))
+
+
 async def _already_handled(message_id: str) -> bool:
     """
     Whether this exact message has been processed before.
@@ -111,6 +154,7 @@ async def verify_subscription(
     hub_mode: str = Query(default="", alias="hub.mode"),
     hub_verify_token: str = Query(default="", alias="hub.verify_token"),
     hub_challenge: str = Query(default="", alias="hub.challenge"),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Meta's one-time check that we own this URL.
@@ -119,21 +163,108 @@ async def verify_subscription(
     the challenge back as plain text completes the subscription. Returns 403
     on a wrong token so a stranger cannot point their own app at this URL.
     """
-    settings = get_settings()
-    expected = settings.WHATSAPP_VERIFY_TOKEN
+    verify_tokens, _ = await _secrets(db)
 
-    if not expected:
+    if not verify_tokens:
         logger.warning("whatsapp_verify_not_configured")
         return Response(status_code=503)
 
-    if hub_mode == "subscribe" and hmac.compare_digest(
-        hub_verify_token, expected
-    ):
+    # Every token is compared, with no early exit, so the time taken does not
+    # reveal which one (if any) matched.
+    matches = [hmac.compare_digest(hub_verify_token, t) for t in verify_tokens]
+    if hub_mode == "subscribe" and any(matches):
         logger.info("whatsapp_webhook_verified")
         return Response(content=hub_challenge, media_type="text/plain")
 
     logger.warning("whatsapp_verify_rejected", mode=hub_mode)
     return Response(status_code=403)
+
+
+async def _number_owners(db: AsyncSession):
+    """
+    Every agent's saved WhatsApp number, with the app secret it signs with.
+
+    Returns (owners by phone_number_id, every agent app secret, and for each
+    secret the WhatsApp Business Account ids saved with it). Deleted agents
+    are left out: a deleted business must not receive messages.
+    """
+    rows = (
+        await db.execute(
+            select(ChannelSetting, Agent)
+            .join(Agent, Agent.id == ChannelSetting.agent_id)
+            .where(
+                ChannelSetting.channel == "whatsapp",
+                ChannelSetting.is_enabled.is_(True),
+                Agent.deleted_at.is_(None),
+            )
+        )
+    ).all()
+    owners: dict[str, list[NumberOwner]] = {}
+    secrets: list[str] = []
+    secret_accounts: dict[str, set[str]] = {}
+    for row, agent in rows:
+        try:
+            app_secret = read_secrets(row).get("app_secret") or None
+        except ValueError:
+            app_secret = None
+        if app_secret:
+            secrets.append(app_secret)
+        pid = row.phone_number_id or (row.config or {}).get("phone_number_id")
+        waba = row.business_account_id or (row.config or {}).get("business_account_id")
+        if app_secret and waba:
+            secret_accounts.setdefault(app_secret, set()).add(str(waba))
+        if pid:
+            owners.setdefault(str(pid), []).append(
+                NumberOwner(
+                    agent_id=agent.id, agent_type=agent.type, phone_number_id=str(pid),
+                    business_account_id=str(waba) if waba else None, app_secret=app_secret,
+                )
+            )
+    return owners, secrets, secret_accounts
+
+
+def _split_changes(payload: dict, owners, matched, platform_secret, secret_accounts):
+    """
+    Sort a delivery's changes: sales, reminders, or refused. See
+    services/sales/routing.py for the rules and why each change is checked on
+    its own.
+
+    Returns (the payload with only the reminder-path changes left in, and a
+    list of (owner, change) for the sales path).
+    """
+    reminder_entries = []
+    sales: list[tuple[NumberOwner, dict]] = []
+    for entry in payload.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        waba = str(entry.get("id") or "") or None
+        kept = []
+        for change in entry.get("changes") or []:
+            if not isinstance(change, dict):
+                continue
+            if change.get("field") in TEMPLATE_FIELDS:
+                if authorize_account_change(waba_id=waba, secret_accounts=secret_accounts,
+                                            matched=matched, platform_secret=platform_secret):
+                    kept.append(change)
+                else:
+                    logger.warning("whatsapp_change_refused", reason="account_not_ours")
+                continue
+            pid = phone_number_id_of(change)
+            verdict = authorize_change(
+                phone_number_id=pid, waba_id=waba, owners=owners.get(pid or "", []),
+                matched=matched, platform_secret=platform_secret,
+            )
+            if verdict.route == "sales":
+                if change.get("field", "messages") == "messages":
+                    sales.append((verdict.owner, change))
+            elif verdict.route == "reminder":
+                kept.append(change)
+            else:
+                logger.warning("whatsapp_change_refused", reason=verdict.reason,
+                               agent_id=str(verdict.owner.agent_id) if verdict.owner else None)
+        if kept:
+            reminder_entries.append({**entry, "changes": kept})
+    return {**payload, "entry": reminder_entries}, sales
 
 
 @router.post("/whatsapp", include_in_schema=False)
@@ -142,19 +273,20 @@ async def receive(
     db: AsyncSession = Depends(get_db),
     engine: ReminderEngine = Depends(_get_engine),
 ):
-    """Taps, replies and STOP, arriving from Meta."""
-    settings = get_settings()
+    """Taps, replies and STOP for reminders; enquiries for sales agents."""
     raw = await request.body()
+    owners, agent_secrets, secret_accounts = await _number_owners(db)
+    platform_secret = get_settings().WHATSAPP_APP_SECRET
 
-    if not settings.whatsapp_webhook_configured:
+    if not (platform_secret or agent_secrets):
         logger.warning("whatsapp_webhook_not_configured")
         return Response(status_code=503)
 
-    if not signature_ok(
-        raw,
-        request.headers.get("X-Hub-Signature-256"),
-        settings.WHATSAPP_APP_SECRET,
-    ):
+    header = request.headers.get("X-Hub-Signature-256")
+    matched = matched_secrets(
+        [platform_secret, *agent_secrets], lambda secret: signature_ok(raw, header, secret)
+    )
+    if not matched:
         logger.warning("whatsapp_signature_rejected")
         return Response(status_code=403)
 
@@ -163,6 +295,39 @@ async def receive(
     except ValueError:
         logger.warning("whatsapp_body_not_json")
         return Response(status_code=200)
+    if not isinstance(payload, dict):
+        return Response(status_code=200)
+
+    payload, sales_changes = _split_changes(
+        payload, owners, matched, platform_secret, secret_accounts
+    )
+
+    # ---- Sales: write it down, then answer. See services/sales/inbound.py.
+    #
+    # The one place this endpoint does not answer 200 after a good signature:
+    # if a customer's message cannot be saved, Meta must send it again, or it
+    # is lost. Reminders in the same delivery are not handled yet at that
+    # point, so the retry does not double them.
+    if sales_changes:
+        conversation_ids: set = set()
+        try:
+            for owner, change in sales_changes:
+                result = await ingest_change(
+                    db, agent_id=owner.agent_id, phone_number_id=owner.phone_number_id,
+                    value=change.get("value") or {},
+                )
+                conversation_ids |= result.conversation_ids
+            await db.commit()
+        except Exception as exc:  # noqa: BLE001
+            await db.rollback()
+            logger.error("sales_ingest_failed", error=str(exc))
+            return Response(status_code=503)
+        try:
+            redis = get_redis_sync()
+        except RuntimeError:
+            redis = None
+        for conversation_id in conversation_ids:
+            await sales_queue.push(redis, conversation_id)
 
     try:
         for message, contact_wa_id in _messages(payload):
@@ -170,7 +335,36 @@ async def receive(
     except Exception as exc:  # noqa: BLE001 — see module docstring
         logger.error("whatsapp_webhook_error", error=str(exc))
 
+    # Template approvals pushed by Meta: approved, rejected, paused, or moved
+    # to another category. Same signature, same always-200 rule. The
+    # scheduled sync stays as the safety net for anything missed here.
+    try:
+        for waba, field_name, value in _template_changes(payload):
+            outcome = await apply_webhook_change(db, waba, field_name, value)
+            logger.info("whatsapp_template_webhook", business_account_id=waba,
+                        field=field_name, outcome=outcome)
+    except Exception as exc:  # noqa: BLE001 — see module docstring
+        await db.rollback()
+        logger.error("whatsapp_template_webhook_error", error=str(exc))
+
     return Response(status_code=200)
+
+
+def _template_changes(payload: dict):
+    """
+    Yield (business account id, field, value) for template changes.
+
+    These arrive on the WhatsApp Business Account object: entry.id is the
+    account, change.field names the kind. Only fields the app subscribed to
+    in Meta's App Dashboard are ever sent.
+    """
+    if payload.get("object") != "whatsapp_business_account":
+        return
+    for entry in payload.get("entry") or []:
+        waba = str(entry.get("id") or "")
+        for change in entry.get("changes") or []:
+            if change.get("field") in TEMPLATE_FIELDS and waba:
+                yield waba, change["field"], change.get("value") or {}
 
 
 def _messages(payload: dict):
@@ -205,26 +399,36 @@ async def _handle_one(
     kind = message.get("type")
 
     if kind == "button":
-        await _handle_button(message, db=db, engine=engine)
+        await _handle_button(message, wa_id, db=db, engine=engine)
         return
 
     if kind == "text":
         text = (message.get("text") or {}).get("body")
         if is_stop_word(text):
-            await _handle_stop(wa_id, db=db)
+            opted_out = await _handle_stop(wa_id, db=db)
+            if opted_out:
+                # One last message, confirming the stop. It is the reply to
+                # their own STOP, so it is the only thing they would expect.
+                agent = await _latest_agent_for([p.id for p in opted_out], db=db)
+                await send_reply(agent, wa_id, "stop", name=opted_out[0].name)
         else:
             # Someone typed a real sentence at a reminder. Nothing here can
-            # answer it, and pretending otherwise with an auto-reply is how a
-            # service number starts looking like a bot to Meta. Logged so
-            # whoever set the reminder up can see it was said.
-            logger.info("whatsapp_text_ignored", wa_id=wa_id)
+            # answer it in words: an LLM chatting back is how a service number
+            # starts looking like a bot to Meta. The owner's fixed reply
+            # ("please tap a button") is sent instead, if he wrote one.
+            logger.info("whatsapp_text_received", wa_id=wa_id)
+            people = await _people_for_number(wa_id, db=db)
+            people = [p for p in people if p.opted_out_at is None]
+            if people:
+                agent = await _latest_agent_for([p.id for p in people], db=db)
+                await send_reply(agent, wa_id, "other", name=people[0].name)
         return
 
     logger.info("whatsapp_message_ignored", kind=kind)
 
 
 async def _handle_button(
-    message: dict, *, db: AsyncSession, engine: ReminderEngine
+    message: dict, wa_id: str | None, *, db: AsyncSession, engine: ReminderEngine
 ) -> None:
     """
     A quick-reply tap. The payload says which reminder and what they meant.
@@ -253,6 +457,10 @@ async def _handle_button(
             occurrence_id=occurrence_id,
             changed=changed,
         )
+        # Only when the tap actually closed it. A second tap, or a tap on a
+        # reminder already missed, must not be told "marked as done".
+        if changed:
+            await _reply_for_occurrence(occurrence_uuid, wa_id, "done", db=db)
     elif action == "snooze":
         until = await engine.snooze(occurrence_uuid, channel="whatsapp")
         logger.info(
@@ -260,11 +468,16 @@ async def _handle_button(
             occurrence_id=occurrence_id,
             until=until.isoformat() if until else None,
         )
+        if until is not None:
+            await _reply_for_occurrence(
+                occurrence_uuid, wa_id, "snooze", db=db, until=until
+            )
     elif action == "stop":
         # "Cancel reminder" on the renewal template. It stops this person's
         # reminders exactly as a typed STOP does — a button that said "cancel"
         # and only cancelled one night would be a lie.
-        await _opt_out_by_occurrence(occurrence_uuid, db=db)
+        if await _opt_out_by_occurrence(occurrence_uuid, db=db):
+            await _reply_for_occurrence(occurrence_uuid, wa_id, "stop", db=db)
     else:
         # "paid" and "said_paid" belong to Vasool's invoice template, which
         # has no invoices to act on yet. Logged rather than dropped silently,
@@ -276,7 +489,7 @@ async def _handle_button(
         )
 
 
-async def _handle_stop(wa_id: str | None, *, db: AsyncSession) -> None:
+async def _handle_stop(wa_id: str | None, *, db: AsyncSession) -> list[Person]:
     """
     Somebody said stop. Every reminder for them ends, on every channel.
 
@@ -285,25 +498,16 @@ async def _handle_stop(wa_id: str | None, *, db: AsyncSession) -> None:
     agree on the country code, the spaces or the leading zero. Ten digits is
     enough to identify an Indian mobile and short enough to survive all three
     spellings.
+
+    Returns the people it opted out, so the caller can confirm the stop.
     """
-    if not wa_id:
-        return
-
-    tail = "".join(ch for ch in wa_id if ch.isdigit())[-10:]
-    if len(tail) < 10:
-        logger.warning("whatsapp_stop_unmatched_number")
-        return
-
-    result = await db.execute(select(Person).where(Person.opted_out_at.is_(None)))
     people = [
-        p
-        for p in result.scalars().all()
-        if _tail(p.whatsapp) == tail or _tail(p.phone) == tail
+        p for p in await _people_for_number(wa_id, db=db) if p.opted_out_at is None
     ]
 
     if not people:
         logger.warning("whatsapp_stop_no_match")
-        return
+        return []
 
     now = datetime.now(timezone.utc)
     for person in people:
@@ -314,10 +518,11 @@ async def _handle_stop(wa_id: str | None, *, db: AsyncSession) -> None:
 
     await _cancel_pending_for([p.id for p in people], db=db, now=now)
     await db.commit()
+    return people
 
 
-async def _opt_out_by_occurrence(occurrence_id: UUID, *, db: AsyncSession) -> None:
-    """Opt out whoever this occurrence belongs to."""
+async def _opt_out_by_occurrence(occurrence_id: UUID, *, db: AsyncSession) -> bool:
+    """Opt out whoever this occurrence belongs to. True if they were opted out now."""
     result = await db.execute(
         select(Person)
         .join(Reminder, Reminder.person_id == Person.id)
@@ -326,7 +531,7 @@ async def _opt_out_by_occurrence(occurrence_id: UUID, *, db: AsyncSession) -> No
     )
     person = result.scalars().first()
     if person is None or person.opted_out_at is not None:
-        return
+        return False
 
     now = datetime.now(timezone.utc)
     person.opted_out_at = now
@@ -335,6 +540,7 @@ async def _opt_out_by_occurrence(occurrence_id: UUID, *, db: AsyncSession) -> No
     await _cancel_pending_for([person.id], db=db, now=now)
     await db.commit()
     logger.info("person_opted_out", person_id=str(person.id), via="whatsapp-button")
+    return True
 
 
 async def _cancel_pending_for(person_ids: list, *, db: AsyncSession, now) -> None:
@@ -389,3 +595,84 @@ def _tail(number: str | None) -> str | None:
         return None
     digits = "".join(ch for ch in number if ch.isdigit())
     return digits[-10:] if len(digits) >= 10 else None
+
+
+# ---------------------------------------------------------------- replies
+
+
+async def _people_for_number(wa_id: str | None, *, db: AsyncSession) -> list[Person]:
+    """Everyone on file with this number, matched on its last ten digits."""
+    if not wa_id:
+        return []
+    tail = "".join(ch for ch in wa_id if ch.isdigit())[-10:]
+    if len(tail) < 10:
+        logger.warning("whatsapp_number_unmatched")
+        return []
+    result = await db.execute(select(Person))
+    return [
+        p
+        for p in result.scalars().all()
+        if _tail(p.whatsapp) == tail or _tail(p.phone) == tail
+    ]
+
+
+async def _latest_agent_for(person_ids: list, *, db: AsyncSession):
+    """
+    The agent that last reminded one of these people.
+
+    A typed message carries no reminder, only a number, and the same number can
+    sit under two agents — Amma's son's reminders and her clinic's. The one
+    that wrote to her most recently is the one she is answering.
+    """
+    if not person_ids:
+        return None
+    result = await db.execute(
+        select(Reminder)
+        .options(joinedload(Reminder.agent))
+        .join(Occurrence, Occurrence.reminder_id == Reminder.id)
+        .where(Reminder.person_id.in_(person_ids), Occurrence.due_at <= datetime.now(timezone.utc))
+        .order_by(Occurrence.due_at.desc())
+        .limit(1)
+    )
+    reminder = result.scalars().first()
+    if reminder is None:
+        result = await db.execute(
+            select(Reminder)
+            .options(joinedload(Reminder.agent))
+            .where(Reminder.person_id.in_(person_ids))
+            .limit(1)
+        )
+        reminder = result.scalars().first()
+    return reminder.agent if reminder else None
+
+
+async def _reply_for_occurrence(
+    occurrence_id: UUID,
+    wa_id: str | None,
+    action: str,
+    *,
+    db: AsyncSession,
+    until: datetime | None = None,
+) -> None:
+    """Send the owner's reply for a tap on this occurrence. Never raises."""
+    try:
+        result = await db.execute(
+            select(Reminder)
+            .options(joinedload(Reminder.agent), joinedload(Reminder.person))
+            .join(Occurrence, Occurrence.reminder_id == Reminder.id)
+            .where(Occurrence.id == occurrence_id)
+        )
+        reminder = result.scalars().first()
+        if reminder is None:
+            return
+        person = reminder.person
+        await send_reply(
+            reminder.agent,
+            wa_id,
+            action,
+            name=person.name if person else "",
+            reminder=reminder.title,
+            time=friendly_time(until, person.timezone if person else None),
+        )
+    except Exception as exc:  # noqa: BLE001 — the tap is handled; the reply is extra
+        logger.error("whatsapp_reply_lookup_failed", action=action, error=str(exc))

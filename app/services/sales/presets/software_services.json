@@ -1,0 +1,42 @@
+{
+  "title": "Software or services company",
+  "for": "An agency or firm selling projects, retainers or professional services.",
+  "config": {
+    "offering_kinds": ["service", "package"],
+    "offering_attributes": [
+      {"key": "delivery_weeks", "label": "Typical delivery (weeks)", "type": "number"},
+      {"key": "engagement", "label": "Engagement", "type": "choice",
+       "options": ["Fixed price", "Monthly retainer", "Hourly"]}
+    ],
+    "lead_fields": [
+      {"key": "requirements", "label": "Project requirements", "type": "text",
+       "description_for_ai": "What they want built or done, in their words.",
+       "required_to_qualify": true},
+      {"key": "budget", "label": "Budget", "type": "money",
+       "description_for_ai": "Budget for the project, if they say.", "required_to_qualify": true},
+      {"key": "timeline", "label": "Timeline", "type": "text",
+       "description_for_ai": "When they need it."},
+      {"key": "company", "label": "Company", "type": "text",
+       "description_for_ai": "Their company name, if they share it."},
+      {"key": "email", "label": "Email", "type": "email",
+       "description_for_ai": "An email for the proposal, only if they offer it."},
+      {"key": "demo_date", "label": "Call / demo", "type": "date",
+       "description_for_ai": "The day they agree to a call or demo."}
+    ],
+    "pipeline_stages": [
+      {"key": "new", "label": "New", "kind": "open"},
+      {"key": "discovery", "label": "Discovery", "kind": "open"},
+      {"key": "qualified", "label": "Qualified", "kind": "open"},
+      {"key": "demo_scheduled", "label": "Call scheduled", "kind": "open"},
+      {"key": "proposal_sent", "label": "Proposal sent", "kind": "open", "ai_may_set": false},
+      {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
+      {"key": "won", "label": "Won", "kind": "won", "ai_may_set": false},
+      {"key": "lost", "label": "Lost", "kind": "lost", "ai_may_set": false}
+    ],
+    "qualification_rules": [
+      {"stage": "demo_scheduled", "all": [{"field": "demo_date", "op": "present"}]},
+      {"stage": "qualified", "all": [{"field": "requirements", "op": "present"},
+                                     {"field": "budget", "op": "present"}]}
+    ]
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "title": "Retail showroom",
+  "for": "A shop or showroom selling physical products, in store or delivered.",
+  "config": {
+    "offering_kinds": ["product"],
+    "offering_attributes": [
+      {"key": "colour", "label": "Colour", "type": "text"},
+      {"key": "material", "label": "Material", "type": "text"},
+      {"key": "size", "label": "Size", "type": "text"}
+    ],
+    "lead_fields": [
+      {"key": "product_interest", "label": "Looking for", "type": "text",
+       "description_for_ai": "The kind of product they want, e.g. the item and its style.",
+       "required_to_qualify": true},
+      {"key": "colour", "label": "Colour", "type": "text",
+       "description_for_ai": "Colour they prefer, if they say."},
+      {"key": "material", "label": "Material", "type": "text",
+       "description_for_ai": "Material they prefer, if they say."},
+      {"key": "budget", "label": "Budget", "type": "money",
+       "description_for_ai": "Most they want to spend.", "required_to_qualify": true},
+      {"key": "visit_date", "label": "Planned visit", "type": "date",
+       "description_for_ai": "The day they say they will come to the store."},
+      {"key": "delivery_city", "label": "Delivery city", "type": "text",
+       "description_for_ai": "Where they want it delivered, if they ask for delivery."}
+    ],
+    "pipeline_stages": [
+      {"key": "new", "label": "New", "kind": "open"},
+      {"key": "engaged", "label": "Engaged", "kind": "open"},
+      {"key": "interested", "label": "Interested", "kind": "open"},
+      {"key": "visit_planned", "label": "Visit planned", "kind": "open"},
+      {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
+      {"key": "purchased", "label": "Purchased", "kind": "won", "ai_may_set": false},
+      {"key": "lost", "label": "Lost", "kind": "lost", "ai_may_set": false},
+      {"key": "not_interested", "label": "Not interested", "kind": "lost"}
+    ],
+    "qualification_rules": [
+      {"stage": "visit_planned", "all": [{"field": "visit_date", "op": "present"}]},
+      {"stage": "interested", "all": [{"field": "product_interest", "op": "present"},
+                                      {"field": "budget", "op": "present"}]}
+    ]
+  }
+}

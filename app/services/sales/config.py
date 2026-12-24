@@ -1,0 +1,310 @@
+"""
+Sales Assistant — what one business configures.
+
+The problem: a saree shop wants to know a customer's colour, material and
+budget. A builder wants location, property type and budget. A software agency
+wants requirements, budget and timeline. If any of those words were written
+into the engine, every new kind of business would need a code change.
+
+So the engine knows only shapes: "a lead field of type money", "a stage of kind
+won". The words come from here, per agent, saved in sales_settings.config and
+checked by this model every time the owner saves. A new industry is a new
+preset file (app/services/sales/presets/) or the owner's own edits.
+
+Phase 1 uses the business profile, the welcome text and the STOP reply.
+Phase 2 adds the AI's side: tone, languages, instructions, the lead fields it
+may capture, the offering attributes it can filter on, and the fallback and
+escalation messages. Stages and qualification rules are validated now and
+applied by lead management in phase 4.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+FieldType = Literal[
+    "text", "number", "money", "date", "choice", "multi_choice", "boolean", "phone", "email"
+]
+
+
+def _check_key(value: str, what: str) -> str:
+    value = (value or "").strip()
+    if not _KEY_RE.match(value):
+        raise ValueError(
+            f"The {what} key '{value}' must start with a letter and use only "
+            "lowercase letters, digits and underscores (at most 40)."
+        )
+    return value
+
+
+class FieldDef(BaseModel):
+    """One detail worth knowing: a lead field or an offering attribute."""
+
+    key: str
+    label: str = Field(min_length=1, max_length=80)
+    type: FieldType = "text"
+    options: list[str] = Field(default_factory=list, max_length=50)
+    # Read by the AI in phase 2: what this field means and how to ask for it.
+    description_for_ai: str = Field(default="", max_length=300)
+    required_to_qualify: bool = False
+
+    @field_validator("key")
+    @classmethod
+    def _key(cls, v: str) -> str:
+        return _check_key(v, "field")
+
+    @model_validator(mode="after")
+    def _options(self) -> "FieldDef":
+        if self.type in ("choice", "multi_choice") and not self.options:
+            raise ValueError(f"'{self.label}' is a choice, so it needs at least one option.")
+        if self.type not in ("choice", "multi_choice") and self.options:
+            raise ValueError(f"'{self.label}' is not a choice, so it cannot have options.")
+        return self
+
+
+class StageDef(BaseModel):
+    """One step in this business's sales pipeline."""
+
+    key: str
+    label: str = Field(min_length=1, max_length=60)
+    # open: still in play. won: a confirmed sale/booking/enrolment. lost: gone.
+    kind: Literal["open", "won", "lost"] = "open"
+    # Whether the assistant may move a lead into this stage by itself. A won
+    # stage never allows it: a customer saying "I'll buy" is not a sale. Left
+    # out, it follows the kind: yes for open and lost, no for won — so the
+    # safe answer needs no extra typing.
+    ai_may_set: bool | None = None
+
+    @field_validator("key")
+    @classmethod
+    def _key(cls, v: str) -> str:
+        return _check_key(v, "stage")
+
+    @model_validator(mode="after")
+    def _won_is_confirmed(self) -> "StageDef":
+        if self.ai_may_set is None:
+            self.ai_may_set = self.kind != "won"
+        if self.kind == "won" and self.ai_may_set:
+            raise ValueError(
+                f"'{self.label}' counts as a confirmed sale, so only the owner or "
+                "a connected system can set it, never the assistant."
+            )
+        return self
+
+
+class Condition(BaseModel):
+    field: str
+    op: Literal["present", "equals", "in", "gte", "lte"] = "present"
+    value: Any = None
+
+
+class QualificationRule(BaseModel):
+    """'When all of these are true, move the lead to this stage.'"""
+
+    stage: str
+    all: list[Condition] = Field(min_length=1, max_length=10)
+
+
+class Business(BaseModel):
+    name: str = Field(default="", max_length=120)
+    category: str = Field(default="", max_length=80)
+    description: str = Field(default="", max_length=1000)
+    address: str = Field(default="", max_length=300)
+    opening_hours: str = Field(default="", max_length=300)
+    website: str = Field(default="", max_length=300)
+
+
+DEFAULT_WELCOME = "Hello{customer_name_comma}! Thanks for messaging {business_name}. How can we help you today?"
+DEFAULT_FALLBACK = "Thanks for your message! Someone from {business_name} will reply to you shortly."
+DEFAULT_ESCALATION = "Let me check that with the team at {business_name} and get back to you."
+DEFAULT_STOP_REPLY = (
+    "You won't get any more messages from {business_name}. "
+    "Write to us any time if you need anything."
+)
+
+
+class SalesConfig(BaseModel):
+    """Everything one sales agent is configured with."""
+
+    business: Business = Field(default_factory=Business)
+    languages: list[str] = Field(default_factory=lambda: ["english"], min_length=1, max_length=10)
+    tone: str = Field(default="friendly and helpful", max_length=200)
+    instructions: str = Field(default="", max_length=4000)
+
+    welcome_message: str = Field(default=DEFAULT_WELCOME, min_length=1, max_length=1024)
+    stop_reply: str = Field(default=DEFAULT_STOP_REPLY, max_length=1024)
+    # Extra words that mean STOP for this business, on top of the built-in
+    # list (STOP, UNSUBSCRIBE, and their Tamil forms).
+    extra_stop_words: list[str] = Field(default_factory=list, max_length=20)
+
+    ai_enabled: bool = True
+    # A saved message (with its buttons) to use as the welcome instead of the
+    # plain welcome text above. Its id, as a string. Empty: use the text.
+    welcome_saved_message_id: str = Field(default="", max_length=40)
+    # Sent when the AI is switched off, unreachable, or has nothing safe to
+    # say. The chat is flagged for the owner at the same time.
+    fallback_message: str = Field(default=DEFAULT_FALLBACK, max_length=1024)
+    # Said to the customer when a question goes to the owner.
+    escalation_message: str = Field(default=DEFAULT_ESCALATION, max_length=1024)
+    # A cap on automated AI replies per chat per 24 hours, so a runaway chat
+    # cannot run up the bill. Past it, the owner is told.
+    max_ai_replies_per_day: int = Field(default=40, ge=1, le=500)
+    # A customer silent for this long is greeted again when they come back.
+    new_conversation_gap_hours: int = Field(default=168, ge=1, le=24 * 90)
+
+    # What this business sells, in its own words ("product", "flat", "course").
+    offering_kinds: list[str] = Field(default_factory=lambda: ["offering"], min_length=1, max_length=10)
+    offering_attributes: list[FieldDef] = Field(default_factory=list, max_length=30)
+    lead_fields: list[FieldDef] = Field(default_factory=list, max_length=30)
+    pipeline_stages: list[StageDef] = Field(default_factory=lambda: list(_DEFAULT_STAGES))
+    qualification_rules: list[QualificationRule] = Field(default_factory=list, max_length=20)
+
+    @field_validator("welcome_message", "stop_reply", "instructions", "tone",
+                     "fallback_message", "escalation_message", "welcome_saved_message_id")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        return v.strip()
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "SalesConfig":
+        _unique([f.key for f in self.lead_fields], "lead field")
+        _unique([f.key for f in self.offering_attributes], "offering attribute")
+        stage_keys = [s.key for s in self.pipeline_stages]
+        _unique(stage_keys, "stage")
+        kinds = {s.kind for s in self.pipeline_stages}
+        if "open" not in kinds:
+            raise ValueError("The pipeline needs at least one open stage, where new leads start.")
+        if "won" not in kinds:
+            raise ValueError("The pipeline needs at least one won stage, for a confirmed sale.")
+        fields = {f.key for f in self.lead_fields}
+        for rule in self.qualification_rules:
+            if rule.stage not in stage_keys:
+                raise ValueError(f"A qualification rule moves leads to '{rule.stage}', which is not a stage.")
+            target = next(s for s in self.pipeline_stages if s.key == rule.stage)
+            if target.kind == "won":
+                raise ValueError(
+                    f"A rule cannot move a lead to '{target.label}'. A confirmed sale "
+                    "is set by the owner or a connected system."
+                )
+            for cond in rule.all:
+                if cond.field not in fields:
+                    raise ValueError(f"A qualification rule checks '{cond.field}', which is not a lead field.")
+        return self
+
+    # ---- helpers the engine uses ----
+
+    def first_stage(self) -> str:
+        return next(s.key for s in self.pipeline_stages if s.kind == "open")
+
+
+def _unique(keys: list[str], what: str) -> None:
+    seen: set[str] = set()
+    for key in keys:
+        if key in seen:
+            raise ValueError(f"Two {what}s share the key '{key}'.")
+        seen.add(key)
+
+
+_DEFAULT_STAGES = (
+    StageDef(key="new", label="New", kind="open"),
+    StageDef(key="engaged", label="Engaged", kind="open"),
+    StageDef(key="interested", label="Interested", kind="open"),
+    StageDef(key="qualified", label="Qualified", kind="open"),
+    StageDef(key="needs_human", label="Needs human assistance", kind="open"),
+    StageDef(key="converted", label="Converted", kind="won", ai_may_set=False),
+    StageDef(key="lost", label="Lost", kind="lost", ai_may_set=False),
+    StageDef(key="not_interested", label="Not interested", kind="lost"),
+)
+
+
+# ---------------------------------------------------------------- reading
+
+
+def read_config(raw: dict | None) -> SalesConfig:
+    """
+    The saved config, forgivingly. Used when a message arrives.
+
+    A row saved before a field existed, or edited by hand, must not stop a
+    customer from getting an answer: anything that no longer validates falls
+    back to the defaults, and the problem is visible on the settings page,
+    which uses the strict path.
+    """
+    try:
+        return SalesConfig.model_validate(raw or {})
+    except ValueError:
+        return SalesConfig()
+
+
+def validate_config(raw: dict) -> SalesConfig:
+    """The strict path, used on save. Raises ValueError with one sentence."""
+    try:
+        return SalesConfig.model_validate(raw)
+    except ValueError as exc:
+        raise ValueError(_first_message(exc)) from None
+
+
+def _first_message(exc: Exception) -> str:
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            first = errors()[0]
+            msg = str(first.get("msg", ""))
+            return msg.removeprefix("Value error, ") or str(exc)
+        except Exception:  # noqa: BLE001
+            pass
+    return str(exc)
+
+
+# ---------------------------------------------------------------- rendering
+
+
+def render(text: str, *, business_name: str, customer_name: str | None) -> str:
+    """
+    Fill the blanks an owner may use in a fixed message.
+
+        {business_name}         the business's name
+        {customer_name}         the name on the customer's WhatsApp profile
+        {customer_name_comma}   ", Priya" or nothing — so "Hello{customer_name_comma}!"
+                                reads well whether or not a name is known
+
+    Plain replacement, never str.format: a stray "{" in what the owner typed
+    must not crash a reply at 11pm.
+    """
+    name = (customer_name or "").strip()
+    return (
+        text.replace("{business_name}", business_name.strip() or "us")
+        .replace("{customer_name_comma}", f", {name}" if name else "")
+        .replace("{customer_name}", name or "there")
+    )
+
+
+# ---------------------------------------------------------------- presets
+
+_PRESET_DIR = Path(__file__).resolve().parent / "presets"
+
+
+def list_presets() -> list[dict[str, str]]:
+    """Every starter pack: its id, title and one line on who it is for."""
+    out = []
+    for path in sorted(_PRESET_DIR.glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        out.append({"id": path.stem, "title": data["title"], "for": data["for"]})
+    return out
+
+
+def load_preset(preset_id: str) -> SalesConfig:
+    """A preset as a validated config. Raises KeyError for an unknown id."""
+    if not re.match(r"^[a-z0-9_]+$", preset_id or ""):
+        raise KeyError(preset_id)
+    path = _PRESET_DIR / f"{preset_id}.json"
+    if not path.exists():
+        raise KeyError(preset_id)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return SalesConfig.model_validate(data["config"])

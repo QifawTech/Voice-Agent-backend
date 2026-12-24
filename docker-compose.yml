@@ -95,6 +95,46 @@ services:
       livekit:
         condition: service_healthy
 
+  # ---------- WhatsApp sales worker ----------
+  #
+  # Answers sales customers after the webhook has stored their message. Day to
+  # day you can run it on the host instead (`python -m app.sales_worker`),
+  # like the API. This container is for running it the way production will:
+  #
+  #     docker compose --profile sales up -d --build sales-worker
+  #
+  # It is behind a profile so a plain `docker compose up -d` does not start
+  # it. It talks to postgres and redis by service name, needs no ports, and
+  # reads everything else (ENCRYPTION_KEY above all, to decrypt each
+  # business's WhatsApp token) from .env.
+  #
+  # Safe to run more than one: each chat is locked to one worker at a time.
+  sales-worker:
+    profiles: ["sales"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: voice-agent-backend:dev
+    container_name: voice_agent_sales_worker
+    restart: unless-stopped
+    command: ["python", "-m", "app.sales_worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://voice_agent_user:voice_agent_pass_2026@postgres:5432/voice_agent
+      REDIS_URL: redis://redis:6379/0
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.sales_worker", "--check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres_data:
   redis_data:

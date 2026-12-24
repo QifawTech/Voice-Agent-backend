@@ -1,0 +1,48 @@
+# ============================================================
+# WhatsApp sales worker — PREPARED, NOT DEPLOYED.
+#
+# Production runs on one EC2 server with Docker Compose in ~/voice-infra
+# (see .github/workflows/deploy.yml). That server's docker-compose.yml is not
+# in this repository, so this is written to sit next to it as a second file:
+#
+#   cd ~/voice-infra
+#   docker compose -f docker-compose.yml -f sales-worker.compose.yml up -d sales-worker
+#
+# Before enabling, check one line against the server's own file:
+#   `image:` must be exactly the image the `backend` service uses, so the
+#   worker always runs the same code and migration level as the API.
+#
+# Shared with the backend (must be the same, or replies fail or slow down):
+#   - .env, written by deploy.yml from the ENV_FILE secret. The worker reads
+#     DATABASE_URL, REDIS_URL and ENCRYPTION_KEY from it, exactly as the API
+#     does. Same Redis = instant doorbell; same ENCRYPTION_KEY = it can read
+#     each business's WhatsApp token.
+#   - the compose network, so postgres/redis resolve by service name.
+# ============================================================
+
+services:
+  sales-worker:
+    image: ${REGISTRY}/voice-agent-backend:latest   # ← must match the backend service's image
+    command: ["python", "-m", "app.sales_worker"]
+    env_file: .env
+    environment:
+      ENVIRONMENT: production          # also keeps the simulator switched off
+    # No container_name, so it can be scaled: --scale sales-worker=2.
+    # Each copy reports under its own container id in /health.
+    restart: unless-stopped            # a crash, or the worker giving up after
+                                       # 5 minutes without Postgres, restarts it
+    init: true                         # signals reach Python cleanly as PID 1's child
+    stop_signal: SIGTERM
+    stop_grace_period: 60s             # finish the chat in hand, then leave
+    healthcheck:                       # this worker's own heartbeat in Redis
+      test: ["CMD", "python", "-m", "app.sales_worker", "--check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    # No ports: it only connects out (Postgres, Redis, graph.facebook.com:443).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -82,3 +82,7 @@ stt_debug/
 
 # Test-only settings: throwaway values, no secrets. Needed by CI.
 !.env.test
+
+# Sales Assistant uploads in development (SALES_MEDIA_DIR). Customer-facing
+# photos and PDFs belong in storage, never in git.
+storage/

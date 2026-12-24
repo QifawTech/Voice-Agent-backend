@@ -19,6 +19,17 @@ from app.models.occurrence import Occurrence
 from app.models.order_event import OrderEvent
 from app.models.person import Person
 from app.models.reminder import Reminder
+from app.models.sales import (
+    SalesContact,
+    SalesConversation,
+    SalesKnowledge,
+    SalesMedia,
+    SalesMessage,
+    SalesOffer,
+    SalesOffering,
+    SalesSavedMessage,
+    SalesSettings,
+)
 from app.models.sub_tenant import SubTenant
 from app.models.tenant_tool import TenantTool
 from app.models.whatsapp_template_status import WhatsAppTemplateStatus, WhatsAppTemplateSync
@@ -45,4 +56,14 @@ __all__ = [
     # ---- WhatsApp ----
     "WhatsAppTemplateStatus",
     "WhatsAppTemplateSync",
+    # ---- Sales Assistant ----
+    "SalesSettings",
+    "SalesContact",
+    "SalesConversation",
+    "SalesMessage",
+    "SalesOffering",
+    "SalesKnowledge",
+    "SalesOffer",
+    "SalesMedia",
+    "SalesSavedMessage",
 ]

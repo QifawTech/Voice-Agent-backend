@@ -190,7 +190,7 @@ def clean_text(v: str | None) -> str | None:
 
 
 class AgentCreate(BaseModel):
-    type: str = Field(description="restaurant | nudge | vasool")
+    type: str = Field(description="restaurant | nudge | vasool | sales")
     name: str = Field(min_length=1, max_length=255)
     slug: str | None = Field(
         default=None,

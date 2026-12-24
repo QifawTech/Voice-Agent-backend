@@ -1,0 +1,20 @@
+{
+  "title": "Any business",
+  "for": "A plain start for any kind of business. Rename everything to suit.",
+  "config": {
+    "offering_kinds": ["offering"],
+    "lead_fields": [
+      {"key": "requirement", "label": "What they need", "type": "text",
+       "description_for_ai": "In the customer's own words, what they are looking for.",
+       "required_to_qualify": true},
+      {"key": "budget", "label": "Budget", "type": "money",
+       "description_for_ai": "How much they want to spend, if they say."},
+      {"key": "timeline", "label": "When", "type": "text",
+       "description_for_ai": "When they want it, if they say."}
+    ],
+    "qualification_rules": [
+      {"stage": "qualified", "all": [{"field": "requirement", "op": "present"},
+                                     {"field": "budget", "op": "present"}]}
+    ]
+  }
+}

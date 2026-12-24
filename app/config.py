@@ -213,6 +213,16 @@ class Settings(BaseSettings):
     # called stale: still used, but the dashboard and the preview say so.
     WHATSAPP_TEMPLATE_STALE_HOURS: int = 48
 
+    # ---- Sales Assistant: uploaded photos and PDFs ----
+    # "local" keeps them in SALES_MEDIA_DIR (development). "s3" keeps them in
+    # SALES_S3_BUCKET (production), because a container's own disk is wiped on
+    # every deploy. Production refuses uploads unless this is "s3".
+    SALES_STORAGE_BACKEND: str = "local"
+    SALES_MEDIA_DIR: str = "storage/sales_media"
+    SALES_S3_BUCKET: str = ""
+    SALES_S3_PREFIX: str = "sales-media"
+    SALES_S3_REGION: str = ""
+
     # Graph API version in the send URL. Pinned rather than "latest", because
     # Meta retires versions on a schedule and an unpinned client starts failing
     # on a date nobody chose.

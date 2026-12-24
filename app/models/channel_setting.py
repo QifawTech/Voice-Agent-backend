@@ -77,6 +77,14 @@ class ChannelSetting(Base):
     # Fernet ciphertext of a JSON object of the secret values. Never returned.
     secrets_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # WhatsApp only: copies of config["phone_number_id"] and
+    # config["business_account_id"], kept in step by apply_update(). They exist
+    # so the webhook can answer "which business owns this number?" with an
+    # indexed lookup instead of reading every row's JSON, and can check that a
+    # message really came from that business's WhatsApp account.
+    phone_number_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    business_account_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

@@ -205,6 +205,15 @@ def _read_secrets(row: ChannelSetting) -> dict[str, str]:
     return json.loads(decrypt_token(row.secrets_encrypted))
 
 
+def read_secrets(row: ChannelSetting) -> dict[str, str]:
+    """
+    The row's decrypted secrets, for server-side use only (the webhook needs
+    an agent's app secret to check a signature). Never return these to a
+    browser or write them to a log. Raises ValueError when unreadable.
+    """
+    return _read_secrets(row)
+
+
 def apply_update(
     row: ChannelSetting,
     *,
@@ -272,6 +281,10 @@ def apply_update(
 
     row.config = config
     row.secrets_encrypted = encrypt_token(json.dumps(secrets)) if secrets else None
+    if row.channel == "whatsapp":
+        # Indexed copies for the webhook's "who owns this number?" lookup.
+        row.phone_number_id = config.get("phone_number_id") or None
+        row.business_account_id = config.get("business_account_id") or None
 
 
 def _check_own_line(config: dict, secrets: dict) -> None:

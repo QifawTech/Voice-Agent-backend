@@ -187,6 +187,8 @@ def create_app() -> FastAPI:
         # orchestrator that restarts the API because the scheduler stopped
         # fixes nothing and hides the real fault.
         scheduler = await _scheduler_health()
+        # Same idea for the WhatsApp sales worker: reported, never fatal.
+        sales_worker = await _sales_worker_health()
 
         status = "ok" if (db_ok and redis_ok) else "degraded"
 
@@ -200,7 +202,19 @@ def create_app() -> FastAPI:
                 "redis": "connected" if redis_ok else "disconnected",
             },
             "scheduler": scheduler,
+            "sales_worker": sales_worker,
         }
+
+    async def _sales_worker_health() -> dict:
+        """Every sales worker, alive or stale, by name. Never raises."""
+        from app.services.sales import workers
+
+        try:
+            from app.redis_client import get_redis_sync
+
+            return await workers.status(get_redis_sync())
+        except Exception as exc:
+            return {"status": "unknown", "detail": str(exc)}
 
     async def _scheduler_health() -> dict:
         """Read the scheduler's heartbeat. Never raises."""
@@ -318,6 +332,8 @@ def create_app() -> FastAPI:
     from app.routes.agent_config import router as agent_config_router
     from app.routes.agent_tests import router as agent_tests_router
     from app.routes.instruction_builder import router as instruction_builder_router
+    from app.routes.sales import router as sales_router
+    from app.routes.sales_catalog import router as sales_catalog_router
 
     app.include_router(auth_router)
     app.include_router(tenant_router)
@@ -334,6 +350,8 @@ def create_app() -> FastAPI:
     app.include_router(agent_config_router)
     app.include_router(agent_tests_router)
     app.include_router(instruction_builder_router)
+    app.include_router(sales_router)
+    app.include_router(sales_catalog_router)
 
     logger.info("fastapi_app_created", routes=len(app.routes))
 

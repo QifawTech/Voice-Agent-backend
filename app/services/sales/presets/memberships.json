@@ -1,0 +1,29 @@
+{
+  "title": "Memberships and subscriptions",
+  "for": "A business that sells recurring plans: a gym, club, coworking space, internet or software plan.",
+  "config": {
+    "offering_kinds": ["plan", "add_on"],
+    "offering_attributes": [
+      {"key": "billing_period", "label": "Billed", "type": "choice", "options": ["Monthly", "Quarterly", "Yearly"]},
+      {"key": "includes", "label": "Includes", "type": "text"}
+    ],
+    "lead_fields": [
+      {"key": "plan_interest", "label": "Plan", "type": "text",
+       "description_for_ai": "The plan they are interested in.", "required_to_qualify": true},
+      {"key": "start_date", "label": "Wants to start", "type": "text",
+       "description_for_ai": "When they want to start, in their words."},
+      {"key": "trial_wanted", "label": "Wants a trial", "type": "boolean",
+       "description_for_ai": "Whether they asked for a trial."}
+    ],
+    "pipeline_stages": [
+      {"key": "new", "label": "New", "kind": "open"},
+      {"key": "trial_requested", "label": "Trial requested", "kind": "open"},
+      {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
+      {"key": "joined", "label": "Joined", "kind": "won", "ai_may_set": false},
+      {"key": "lost", "label": "Lost", "kind": "lost", "ai_may_set": false}
+    ],
+    "qualification_rules": [
+      {"stage": "trial_requested", "all": [{"field": "trial_wanted", "op": "equals", "value": true}]}
+    ]
+  }
+}

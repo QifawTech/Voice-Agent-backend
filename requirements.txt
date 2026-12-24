@@ -69,3 +69,9 @@ python-dateutil==2.9.0.post0
 # Async SMTP. The stdlib smtplib is blocking, which would stall the whole
 # event loop — including the tick that is trying to send the next reminder.
 aiosmtplib==3.0.2
+
+# ---- Sales Assistant: durable file storage in production ----
+# Photos and PDFs live in S3 when SALES_STORAGE_BACKEND=s3, because a
+# container's own disk is wiped on every deploy. Imported only when S3 is in
+# use. Pinned to the version the mocked-S3 tests ran against (16 Dec 2026).
+boto3==1.43.40

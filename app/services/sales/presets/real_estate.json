@@ -1,0 +1,43 @@
+{
+  "title": "Real estate",
+  "for": "A builder, developer or agent selling or renting homes and plots.",
+  "config": {
+    "offering_kinds": ["property"],
+    "offering_attributes": [
+      {"key": "location", "label": "Location", "type": "text"},
+      {"key": "property_type", "label": "Property type", "type": "choice",
+       "options": ["Apartment", "Villa", "Plot", "Commercial"]},
+      {"key": "bedrooms", "label": "Bedrooms", "type": "number"},
+      {"key": "area_sqft", "label": "Area (sq ft)", "type": "number"}
+    ],
+    "lead_fields": [
+      {"key": "location", "label": "Preferred location", "type": "text",
+       "description_for_ai": "Area or locality they want.", "required_to_qualify": true},
+      {"key": "property_type", "label": "Property type", "type": "choice",
+       "options": ["Apartment", "Villa", "Plot", "Commercial"],
+       "description_for_ai": "The kind of property they want."},
+      {"key": "bedrooms", "label": "Bedrooms", "type": "number",
+       "description_for_ai": "How many bedrooms, if a home."},
+      {"key": "budget", "label": "Budget", "type": "money",
+       "description_for_ai": "Their total budget.", "required_to_qualify": true},
+      {"key": "loan_needed", "label": "Needs a home loan", "type": "boolean",
+       "description_for_ai": "Whether they will need a loan."},
+      {"key": "site_visit_date", "label": "Site visit", "type": "date",
+       "description_for_ai": "The day they agree to visit the site."}
+    ],
+    "pipeline_stages": [
+      {"key": "new", "label": "New enquiry", "kind": "open"},
+      {"key": "qualified", "label": "Qualified", "kind": "open"},
+      {"key": "site_visit", "label": "Site visit planned", "kind": "open"},
+      {"key": "negotiation", "label": "Negotiation", "kind": "open", "ai_may_set": false},
+      {"key": "needs_human", "label": "Needs human assistance", "kind": "open"},
+      {"key": "booked", "label": "Booked", "kind": "won", "ai_may_set": false},
+      {"key": "lost", "label": "Lost", "kind": "lost", "ai_may_set": false}
+    ],
+    "qualification_rules": [
+      {"stage": "site_visit", "all": [{"field": "site_visit_date", "op": "present"}]},
+      {"stage": "qualified", "all": [{"field": "location", "op": "present"},
+                                     {"field": "budget", "op": "present"}]}
+    ]
+  }
+}

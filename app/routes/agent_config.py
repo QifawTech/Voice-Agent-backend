@@ -58,6 +58,7 @@ from app.services.channel_settings import (
     resolve,
 )
 from app.services.channels.email import EmailChannel
+from app.services.sales.numbers import number_conflict
 from app.services.message_builder import Message
 from app.services.timekeeping import utcnow
 
@@ -120,6 +121,13 @@ async def save_channel_settings(
         apply_update(row, is_enabled=payload.is_enabled, values=payload.values)
     except SettingsError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    # One number, one sales agent (services/sales/numbers.py).
+    if channel == "whatsapp" and row.is_enabled:
+        conflict = await number_conflict(db, agent, row.phone_number_id)
+        if conflict:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=conflict)
 
     # A clinic's own phone line is registered with the call server here, before
     # the commit, so a refused line leaves the saved settings exactly as they

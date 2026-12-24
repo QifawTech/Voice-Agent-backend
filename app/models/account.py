@@ -90,6 +90,14 @@ class Account(Base):
         JSON, nullable=True, default=dict
     )  # {greeting, language, tone}
 
+    # ---- Plan ----
+    # Which pricing plan the account is on: starter | growth | pro | family |
+    # family_plus. Decides how many agents may be switched on at once (see
+    # app/services/plans.py). Set by a super admin until payments exist.
+    plan: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="starter", server_default="starter"
+    )
+
     # ---- Status ----
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 

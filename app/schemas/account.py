@@ -94,11 +94,18 @@ class AccountResponse(BaseModel):
     widget_api_key: str | None = None
     upi_id: str | None = None
     voice_config: dict | None = None
+    plan: str = "starter"
     is_active: bool
     created_at: datetime
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class AccountPlanUpdate(BaseModel):
+    """Request body for moving an account to another plan (super admin only)."""
+
+    plan: str = Field(pattern=r"^(starter|growth|pro|family|family_plus)$")
 
 
 class AccountListResponse(BaseModel):

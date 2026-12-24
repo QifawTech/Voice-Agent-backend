@@ -6,6 +6,7 @@ API endpoints for account (restaurant/platform) management:
     GET    /api/v1/accounts                      — List accounts
     GET    /api/v1/accounts/{id}                 — Get account details
     PUT    /api/v1/accounts/{id}                 — Update account config
+    PUT    /api/v1/accounts/{id}/plan            — Move an account to another plan (super admin)
     POST   /api/v1/accounts/{id}/regenerate-key  — Generate new widget API key
     POST   /api/v1/accounts/{id}/test-connection — Test restaurant API connection
     GET    /api/v1/accounts/{id}/embed-code      — Get widget embed code
@@ -23,15 +24,18 @@ from app.config import get_settings
 from app.database import get_db
 from app.logger import get_logger
 from app.middleware.auth import get_current_user
+from app.models.account import Account
 from app.models.admin_user import AdminUser
 from app.redis_client import get_redis
 from app.schemas.account import (
+    AccountPlanUpdate,
     AccountCreate,
     AccountListResponse,
     AccountResponse,
     AccountUpdate,
 )
 from app.services.account_service import AccountService
+from app.services.plans import active_agent_count, get_plan
 
 logger = get_logger(__name__)
 
@@ -183,6 +187,53 @@ async def update_account(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Account not found",
         )
+    return account
+
+
+# ----------------------------------------------------------------
+# CHANGE PLAN
+# ----------------------------------------------------------------
+
+@router.put(
+    "/{account_id}/plan",
+    response_model=AccountResponse,
+    summary="Change Account Plan",
+    description=(
+        "Moves an account to another plan. Super admin only, until payments "
+        "exist: an owner must not be able to give itself Pro. Refused while "
+        "more agents are switched on than the new plan allows."
+    ),
+)
+async def change_account_plan(
+    account_id: UUID,
+    payload: AccountPlanUpdate,
+    current_user: AdminUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if current_user.role != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a super admin can change an account's plan.",
+        )
+    account = await db.get(Account, account_id)
+    if account is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+
+    plan = get_plan(payload.plan)
+    running = await active_agent_count(db, account_id)
+    if plan.agent_limit is not None and running > plan.agent_limit:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"This account has {running} agents switched on, and {plan.label} "
+                f"runs {plan.agent_limit}. Switch {running - plan.agent_limit} off first."
+            ),
+        )
+
+    account.plan = plan.key
+    await db.commit()
+    await db.refresh(account)
+    logger.info("account_plan_changed", account_id=str(account_id), plan=plan.key)
     return account
 
 

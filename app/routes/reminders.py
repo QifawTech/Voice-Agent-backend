@@ -72,6 +72,7 @@ from app.services.reminder_intents import DEFAULT_CURRENCY, INTENTS, SUGGESTED_C
 from app.services.reminder_presets import PRESETS
 from app.services import phone_lines
 from app.services.agent_retirement import retire_agent
+from app.services.plans import PlanLimitError, check_can_switch_on
 from app.services.answer_tokens import verify_token
 from app.services.call_style import validate_call_style
 from app.services.tap_replies import validate_tap_replies
@@ -220,6 +221,13 @@ async def create_agent(
             ),
         )
 
+    # The plan decides how many agents may run at once. A new agent starts
+    # switched on, so it must fit. See app/services/plans.py.
+    try:
+        await check_can_switch_on(db, current_user.account_id, payload.type)
+    except PlanLimitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
     agent = Agent(
         account_id=current_user.account_id,
         type=payload.type,
@@ -273,6 +281,8 @@ async def list_agents(
     summary="Edit Agent",
     description=(
         "Renames an agent, swaps its voice settings, or switches it off. "
+        "Switching one back on is refused (409) if the account's plan already "
+        "has as many agents switched on as it allows. "
         "Switching an agent off stops every reminder on it being claimed, "
         "without touching the occurrences themselves, so switching it back on "
         "resumes rather than restarts.\n\n"
@@ -290,6 +300,13 @@ async def update_agent(
     agent = await _require_agent(agent_id, current_user, db)
 
     changes = payload.model_dump(exclude_unset=True)
+    # Switching an agent back on must fit the plan ("switch any time":
+    # switching off always works, switching on needs a free slot).
+    if changes.get("is_active") is True and not agent.is_active:
+        try:
+            await check_can_switch_on(db, agent.account_id, agent.type, exclude_agent_id=agent.id)
+        except PlanLimitError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
     if "voice_config" in changes:
         changes["voice_config"] = _checked_voice_config(changes["voice_config"])
     for field, value in changes.items():

@@ -33,6 +33,7 @@ SUITES = [
     "test_tenancy_guards.py",
     "test_tenancy_integration.py",
     "test_agent_config.py",
+    "test_plan_limits.py",
     "test_call_style.py",
     "test_instruction_builder.py",
     "test_sales_foundation.py",

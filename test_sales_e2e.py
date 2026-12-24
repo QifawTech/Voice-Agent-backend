@@ -501,6 +501,12 @@ async def main() -> int:
             api = {"Authorization": f"Bearer {r2.json()['access_token']}"}
             r3 = await http.post("/api/v1/accounts", json={"name": f"E2E {s}", "slug": f"e2e-{s}"}, headers=api)
             account_id = r3.json().get("id")
+            # This story runs seven sales agents on one account. New accounts
+            # start on Starter (one agent), so put this one on Pro.
+            if account_id:
+                async with async_session_factory() as db:
+                    await db.execute(update(Account).where(Account.id == uuid.UUID(account_id)).values(plan="pro"))
+                    await db.commit()
             STORY.append("\n## 0. The owner signs up\n")
             check("The owner registers, logs in and creates an account", (r1.status_code, r2.status_code, r3.status_code)
                   == (201, 200, 201), (r1.text[:200], r2.status_code, r3.text[:300]))

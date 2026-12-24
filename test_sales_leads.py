@@ -221,9 +221,9 @@ class World:
         ai_mod.set_llm(None)
         self.app.dependency_overrides.clear()
 
-    def http(self, user=None):
+    def http(self, user=None, role="tenant_admin"):
         u = user or self.owner
-        who = SimpleNamespace(id=u.id, role="account_admin", account_id=u.account_id, email=u.email,
+        who = SimpleNamespace(id=u.id, role=role, account_id=u.account_id, email=u.email,
                               full_name=u.full_name)
         self.app.dependency_overrides[get_current_user] = lambda: who
         return AsyncClient(transport=ASGITransport(app=self.app), base_url="http://t")
@@ -843,8 +843,14 @@ async def test_backfill(w: World):
           lead.suggestions)
     check("the original record is kept word for word in the history",
           migrated and migrated[0].data["captured_details"]["old_field"] == "keep me")
-    check("the business's rules are applied (qualified, Interested)", lead.qualified_at and lead.stage == "interested",
-          lead.stage)
+    check("copied AI readings alone do not qualify the lead or move it", lead.qualified_at is None
+          and lead.stage == "new", lead.stage)
+    async with w.http() as http:
+        body = (await http.patch(f"{w.r()}/leads/{lead.id}", json={"confirm": ["product_interest", "budget"]})).json()
+    check("once a person confirms them, the business's rules apply (qualified, Interested)",
+          body.get("qualified") is True and body.get("stage") == "interested"
+          and {f["key"]: f["source"] for f in body["fields"] if f["value"] is not None}
+          == {"product_interest": "owner", "budget": "owner"}, body.get("stage"))
     check("old open questions become open questions for the owner",
           len(escs) == 1 and escs[0].question == "Is there parking?" and escs[0].status == "open")
     check("the old columns are left exactly as they were", conv.captured_details["old_field"] == "keep me"
@@ -887,9 +893,22 @@ async def test_analytics(w: World):
             await http.post(f"{g}/leads/{lead.id}/stage", json=body)
     await d.send("Hi again, I moved closer", llm=ScriptLLM(plain("Welcome back, Deepa!")))
     await b.send("Can I pause my plan?", llm=ScriptLLM(asker("Can I pause my plan?")))
+    # One real customer (a real number; replies still go to a recording sender).
+    f = Chat(w, "gym", "8006", name="Farid", simulated=False)
+    await f.send("Hi, I want to join")
     async with w.http() as http:
-        st = (await http.get(f"{g}/lead-analytics")).json()
-        camps = (await http.get(f"{g}/campaign-analytics")).json()
+        await http.post(f"{g}/leads/{(await f.lead()).id}/stage", json={"stage": "joined", "won_value": "9000"})
+        real = (await http.get(f"{g}/lead-analytics")).json()
+        real_camps = (await http.get(f"{g}/campaign-analytics")).json()
+        st = (await http.get(f"{g}/lead-analytics", params={"data": "test"})).json()
+        camps = (await http.get(f"{g}/campaign-analytics", params={"data": "test"})).json()
+    check("default view: real customers only (Farid), Test chat left out",
+          real["data"] == "real" and real["total_leads"] == 1 and real["won"] == 1
+          and real["won_value_recorded"] == "9000.00" and real["conversion_rate"] == 1.0, real)
+    check("real campaign numbers leave out the Test chat lead from the poster",
+          next(x for x in real_camps["campaigns"] if x["code"] == "NY26G")["leads"] == 0)
+    check("the Test chat view is labelled and never includes the real customer",
+          st["data"] == "test" and "practice" in st["data_note"] and st["won_value_recorded"] == "12000.00")
     check("total leads: 6 (five customers, and one came back after a lost lead)", st["total_leads"] == 6, st)
     check("new 5, returning 1", st["new_leads"] == 5 and st["returning_leads"] == 1)
     check("qualified: 1 (only Arun gave the required plan)", st["qualified_leads"] == 1)
@@ -920,7 +939,7 @@ async def test_analytics(w: World):
         for f in cfg["lead_fields"]:
             f["required_to_qualify"] = False
         await http.put(f"{w.r('custom')}/settings", json={"config": cfg})
-        st2 = (await http.get(f"{w.r('custom')}/lead-analytics")).json()
+        st2 = (await http.get(f"{w.r('custom')}/lead-analytics", params={"data": "test"})).json()
     check("a business with no 'required to qualify' detail: qualified is shown as not defined, not zero",
           st2["qualified_leads"] is None, st2["qualified_leads"])
 
@@ -957,6 +976,18 @@ PIPELINES = {
 }
 
 
+async def put_pipeline(http, base: str, cfg: dict):
+    """Save a new pipeline; leads in removed stages go to the first new stage of their kind."""
+    resp = await http.put(f"{base}/settings", json={"config": cfg})
+    if resp.status_code != 409:
+        return resp
+    first = {}
+    for st in cfg["pipeline_stages"]:
+        first.setdefault(st.get("kind", "open"), st["key"])
+    moves = {x["stage"]: first[x["kind"]] for x in resp.json()["detail"]["stages"]}
+    return await http.put(f"{base}/settings", json={"config": cfg, "stage_moves": moves})
+
+
 async def test_pipelines(w: World):
     print("\n12. Five businesses' own pipelines, from configuration only")
     for key, (stages, rules, details, expected, won) in PIPELINES.items():
@@ -967,15 +998,32 @@ async def test_pipelines(w: World):
             cfg["qualification_rules"] = [{"stage": st, "all": [{"field": f, "op": "present"} for f in fs]}
                                           for st, fs in rules]
             resp = await http.put(f"{w.r(key)}/settings", json={"config": cfg})
+            if resp.status_code == 409:
+                # Earlier sections left leads in this business's old stages.
+                # A pipeline change must say where they go (never silently lost).
+                in_use = resp.json()["detail"]["stages"]
+                first_of = {kind: next(k for k, _l, kd, _o in stages if kd == kind) for kind in ("open", "won", "lost")
+                            if any(kd == kind for _k, _l, kd, _o in stages)}
+                moves = {x["stage"]: first_of[x["kind"]] for x in in_use}
+                resp = await http.put(f"{w.r(key)}/settings", json={"config": cfg, "stage_moves": moves})
+                check(f"{key}: old stages with leads needed a new home; with one, the save went through",
+                      resp.status_code == 200, resp.text[:200])
         chat = Chat(w, key, f"9{len(key)}{key[:2]}x", name=f"Customer of {key}")
         await chat.send("Hi")
         lead = await chat.lead()
         check(f"{key}: the pipeline is saved and a lead starts at '{stages[0][1]}'",
               resp.status_code == 200 and lead.stage == stages[0][0], resp.text[:200])
+        # The assistant's reading alone (the customer did not say it) is shown
+        # but does not move the lead: a guess is not a fact the customer gave.
         await chat.send("Here are my details", llm=ScriptLLM(saver(details)))
         lead = await chat.lead()
-        check(f"{key}: the details move it to '{dict((s[0], s[1]) for s in stages)[expected]}' by the rules",
-              lead.stage == expected, lead.stage)
+        check(f"{key}: an AI reading alone does not move the lead", lead.stage == stages[0][0]
+              and all(lead.fields[k]["source"] == "ai" for k in details), (lead.stage, lead.fields))
+        said = "My details: " + ", ".join(str(v) for v in details.values())
+        await chat.send(said, llm=ScriptLLM(saver(details)))
+        lead = await chat.lead()
+        check(f"{key}: once the customer says it, the rules move it to "
+              f"'{dict((s[0], s[1]) for s in stages)[expected]}'", lead.stage == expected, lead.stage)
         async with w.http() as http:
             body = (await http.post(f"{w.r(key)}/leads/{lead.id}/stage", json={"stage": won})).json()
         check(f"{key}: only a person marks it '{dict((s[0], s[1]) for s in stages)[won]}'",
@@ -990,7 +1038,9 @@ async def test_pipelines(w: World):
                                   {"key": "interested", "label": "Interested", "kind": "open"},
                                   {"key": "ordered", "label": "Order confirmed", "kind": "won"}]
         cfg["qualification_rules"] = [{"stage": "interested", "all": [{"field": "requirement", "op": "present"}]}]
-        await http.put(f"{w.r('custom')}/settings", json={"config": cfg})
+        resp = await put_pipeline(http, w.r('custom'), cfg)
+        check("the owner-only pipeline is saved (old stages' leads moved, not lost)", resp.status_code == 200,
+              resp.text[:200])
     chat = Chat(w, "custom", "9900", name="Fathima")
     await chat.send("Hi")
     lead = await chat.lead()
@@ -1000,6 +1050,29 @@ async def test_pipelines(w: World):
     lead = await chat.lead()
     check("a lead in an owner-only stage ('Call back') is not moved by the rules",
           lead.stage == "callback" and values(lead)["requirement"] == "lunch for 40", lead.stage)
+
+    # Trust: a rule can demand a person's confirmation; a yes/no detail can't
+    # be "in the customer's words", so that setting is refused.
+    async with w.http() as http:
+        cfg = (await http.get(f"{w.r('custom')}/settings")).json()["config"]
+        cfg["qualification_rules"] = [{"stage": "interested", "all": [
+            {"field": "requirement", "op": "present", "min_source": "owner"}]}]
+        resp = await put_pipeline(http, w.r('custom'), cfg)
+        bad = json.loads(json.dumps(cfg))
+        bad["lead_fields"].append({"key": "needs_delivery", "label": "Needs delivery", "type": "boolean",
+                                   "required_to_qualify": True})
+        refused = await http.put(f"{w.r('custom')}/settings", json={"config": bad})
+    check("a yes/no detail set to 'counts when the customer says it' is refused, with what to choose",
+          refused.status_code == 422 and "yes/no" in refused.text, refused.text[:200])
+    chat = Chat(w, "custom", "9901", name="Gopal")
+    await chat.send("Dinner for 60 people", llm=ScriptLLM(saver({"requirement": "dinner for 60"})))
+    lead = await chat.lead()
+    check("a rule that needs a person's confirmation does not fire on the customer's own words",
+          resp.status_code == 200 and lead.stage == "enquiry" and lead.fields["requirement"]["source"] == "customer",
+          (resp.status_code, lead.stage))
+    async with w.http() as http:
+        body = (await http.patch(f"{w.r('custom')}/leads/{lead.id}", json={"confirm": ["requirement"]})).json()
+    check("once a person confirms it, the rule fires", body.get("stage") == "interested", body.get("stage"))
 
     words = ("saree", "silk", "property", "flat", "bhk", "gym", "salon", "haircut", "course", "student",
              "diwali", "admission", "membership", "caterer")
@@ -1038,12 +1111,166 @@ async def test_no_wasted_ai(w: World):
     async with async_session_factory() as db:
         contact = (await db.execute(select(SalesContact).where(SalesContact.wa_id == chat.wa_id,
                                                                SalesContact.agent_id == chat.agent.id))).scalar_one()
-    check("START is her own consent, recorded with when and how",
-          contact.opted_out_at is None and contact.marketing_opt_in_at is not None
-          and "START" in contact.marketing_opt_in_source and len(new) == 1, contact.marketing_opt_in_source)
+    # Phase 5: START lifts the STOP, but is not a yes to promotions she never gave.
+    check("START lifts her STOP (one confirmation); it is not marketing consent",
+          contact.opted_out_at is None and contact.marketing_opt_in_at is None and len(new) == 1,
+          contact.marketing_opt_in_source)
 
 
 # ================================================================ run
+
+
+# ================================================================ 14. takeover racing the sender
+
+
+class SlowSender(RecordingSender):
+    """A sender whose request to WhatsApp takes a while, like a slow network."""
+
+    def __init__(self, delay: float):
+        super().__init__()
+        self.delay = delay
+
+    async def send(self, **kw):
+        await asyncio.sleep(self.delay)
+        return await super().send(**kw)
+
+
+async def test_concurrency(w: World):
+    print("\n14. Takeover racing the sender: queued replies never escape; a send already under way finishes")
+    import random
+
+    from app.services.sales import inbox as inbox_mod
+    from app.services.sales.outbound import deliver_one
+
+    async def take_over(conversation_id):
+        await asyncio.sleep(random.random() * 0.02)
+        async with async_session_factory() as db:
+            c, _ = await inbox_mod.lock_chat(db, w.retail.id, conversation_id)
+            await inbox_mod.take_over(db, c, leads.Actor("owner", w.owner.id, "Owner"), datetime.now(timezone.utc))
+            await db.commit()
+
+    async def deliver(mid, sender):
+        await asyncio.sleep(random.random() * 0.02)
+        return await deliver_one(async_session_factory, mid, sender=sender)
+
+    rounds, total, sent_total, cancelled_total, broken = 15, 0, 0, 0, []
+    for n in range(rounds):
+        chat = Chat(w, "retail", f"77{n:03d}", name=f"Race {n}")
+        await chat.send("Hi")
+        ids = []
+        async with async_session_factory() as db:
+            for i in range(4):
+                ids.append(await queue_text(db, agent_id=w.retail.id, conversation_id=chat.conversation_id,
+                                            body=f"auto {n}.{i}", sender="ai", dedupe_key=f"race:{n}:{i}",
+                                            now=datetime.now(timezone.utc)))
+            await db.commit()
+        sender = RecordingSender()
+        # Every reply is tried twice at once, as two workers would.
+        await asyncio.gather(take_over(chat.conversation_id), *[deliver(m, sender) for m in ids],
+                             *[deliver(m, sender) for m in ids])
+        conv = await chat.conversation()
+        async with async_session_factory() as db:
+            rows = (await db.execute(select(SalesMessage).where(SalesMessage.id.in_(ids)))).scalars().all()
+        statuses = [r.status for r in rows]
+        bodies_sent = [x["payload"].get("text", {}).get("body") for x in sender.sent]
+        total += len(rows)
+        sent_total += statuses.count("sent")
+        cancelled_total += statuses.count("cancelled")
+        if any(st not in ("sent", "cancelled") for st in statuses):
+            broken.append((n, "left half-done", statuses))
+        if len(sender.sent) != statuses.count("sent"):
+            broken.append((n, "a withdrawn or doubled reply reached WhatsApp", len(sender.sent), statuses))
+        for r in rows:
+            if r.status == "sent" and not (r.sending_started_at < conv.taken_over_at):
+                broken.append((n, "sent although checked after the takeover", r.body))
+            if r.status == "cancelled" and r.body in bodies_sent:
+                broken.append((n, "withdrawn but sent", r.body))
+    check(f"{rounds} races, {total} replies, each tried by two workers at once: every one ended sent or "
+          f"withdrawn, none sent twice, none sent after the takeover was seen", not broken, broken[:3])
+    check("both outcomes really happened in the races (the test is not one-sided)",
+          sent_total > 0 and cancelled_total > 0, (sent_total, cancelled_total))
+
+    # A reply already handed to WhatsApp when the owner takes over cannot be
+    # recalled: it finishes, is shown as sent, and nothing pretends otherwise.
+    chat = Chat(w, "retail", "77999", name="In flight")
+    await chat.send("Hi")
+    async with async_session_factory() as db:
+        mid = await queue_text(db, agent_id=w.retail.id, conversation_id=chat.conversation_id, body="already going",
+                               sender="ai", dedupe_key="race:flight", now=datetime.now(timezone.utc))
+        await db.commit()
+    slow = SlowSender(0.3)
+    job = asyncio.create_task(deliver_one(async_session_factory, mid, sender=slow))
+    await asyncio.sleep(0.1)
+    await take_over(chat.conversation_id)
+    status = await job
+    conv = await chat.conversation()
+    async with async_session_factory() as db:
+        m = await db.get(SalesMessage, mid)
+    check("a reply already on its way to WhatsApp when the owner took over still arrives, and is shown as sent",
+          status == "sent" and m.status == "sent" and len(slow.sent) == 1 and conv.mode == "human"
+          and m.sending_started_at < conv.taken_over_at,
+          (status, m.status))
+
+
+# ================================================================ 15. export and overview
+
+
+async def test_export_overview(w: World):
+    print("\n15. Lead export (safe, own business only) and the Overview")
+    import csv
+    import io
+
+    evil = "=HYPERLINK(\"http://x.invalid\",\"click\")"
+    bad = Chat(w, "soft", "6601", name=evil, simulated=False)
+    await bad.send("Need a billing app, budget 50000", llm=ScriptLLM(saver({"requirements": "billing app"})))
+    sim = Chat(w, "soft", "6602", name="Practice run")
+    await sim.send("Hi")
+    asker_chat = Chat(w, "soft", "6603", name="Mohan", simulated=False)
+    await asker_chat.send("Do you build on Odoo?", llm=ScriptLLM(asker("Do you build on Odoo?")))
+    g = w.r("soft")
+    async with w.http() as http:
+        resp = await http.get(f"{g}/leads/export.csv")
+        test_csv = await http.get(f"{g}/leads/export.csv", params={"data": "test"})
+        both = await http.get(f"{g}/leads/export.csv", params={"data": "all"})
+        ov = (await http.get(f"{g}/overview")).json()
+        la = (await http.get(f"{g}/lead-analytics")).json()
+        ov_test = (await http.get(f"{g}/overview", params={"data": "test"})).json()
+    async with w.http(role="viewer") as http:
+        viewer = await http.get(f"{g}/leads/export.csv")
+    async with w.http(w.stranger) as http:
+        stranger = await http.get(f"{g}/leads/export.csv")
+    text = resp.content.decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(text)))
+    head = rows[0]
+    by_name = {r[head.index("Customer name")]: r for r in rows[1:]}
+    check("export is a CSV download, not cached",
+          resp.status_code == 200 and resp.headers["content-type"].startswith("text/csv")
+          and "attachment" in resp.headers["content-disposition"] and resp.headers["cache-control"] == "no-store",
+          resp.status_code)
+    check("a customer name that is a spreadsheet formula is made harmless (starts with ')",
+          ("'" + evil) in by_name and not any(c.startswith("=") for r in rows for c in r), list(by_name)[:3])
+    check("real customers only by default: the Test chat customer is not in it", "Practice run" not in by_name)
+    check("Test chat can be exported on its own, never mixed",
+          test_csv.status_code == 200 and "Practice run" in test_csv.content.decode("utf-8-sig")
+          and both.status_code == 422)
+    check("each detail comes with where it came from",
+          any(h.endswith("(source)") for h in head) and "Customer said" in text, head)
+    check("internal notes are not exported", not any("note" in h.lower() and "lost" not in h.lower() for h in head))
+    check("only the roles that manage a business may export", viewer.status_code == 403, viewer.status_code)
+    check("another account cannot export this business's leads", stranger.status_code == 404, stranger.status_code)
+    check("Overview: lead numbers are exactly the Leads page numbers",
+          ov["leads"]["total_leads"] == la["total_leads"] and ov["leads"]["won"] == la["won"]
+          and ov["data"] == "real", (ov["leads"]["total_leads"], la["total_leads"]))
+    names = [a["customer_name"] for a in ov["attention"]]
+    check("Overview: chats waiting for the owner are listed, with the question", "Mohan" in names and any(
+        a["oldest_question"] == "Do you build on Odoo?" for a in ov["attention"]), ov["attention"])
+    check("Overview: Test chat is not in the real attention list, only in the Test chat view",
+          "Practice run" not in names and ov_test["data"] == "test"
+          and all(a["customer_name"] != "Mohan" for a in ov_test["attention"]))
+    check("Overview: today's pipeline counts open leads by the business's own stages",
+          ov["open_leads_now"] == sum(x["leads"] for x in ov["open_leads_by_stage"]) and ov["open_leads_now"] >= 2,
+          ov["open_leads_by_stage"])
+    check("Overview: every section has a written definition", set(ov["definitions"]) >= {"attention", "open_leads_now"})
 
 
 async def main() -> int:
@@ -1052,7 +1279,7 @@ async def main() -> int:
     try:
         for t in (test_opening, test_capture, test_no_confirmations, test_stages, test_escalations,
                   test_takeover, test_manual, test_inbox, test_isolation, test_backfill, test_analytics,
-                  test_pipelines, test_no_wasted_ai):
+                  test_pipelines, test_no_wasted_ai, test_concurrency, test_export_overview):
             try:
                 await t(w)
             except Exception as exc:  # noqa: BLE001 — report and carry on with the next section

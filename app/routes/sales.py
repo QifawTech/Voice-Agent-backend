@@ -129,6 +129,7 @@ async def save_settings(
 
         if await saved_of(db, agent.id, cfg.welcome_saved_message_id) is None:
             raise HTTPException(status_code=422, detail="The welcome must be one of this business's saved messages.")
+    await move_leads_for_new_stages(db, agent.id, cfg, payload.stage_moves, current_user)
     row = await _save(db, agent, cfg)
     logger.info("sales_settings_saved", agent_id=str(agent.id), by=str(current_user.id))
     return _settings_view(agent, row)
@@ -151,9 +152,76 @@ async def apply_preset(
     replaced = preset.model_dump(mode="json")
     for key in _PRESET_KEYS:
         current[key] = replaced[key]
-    row = await _save(db, agent, SalesConfig.model_validate(current))
+    new_cfg = SalesConfig.model_validate(current)
+    await move_leads_for_new_stages(db, agent.id, new_cfg, payload.stage_moves, current_user)
+    row = await _save(db, agent, new_cfg)
     logger.info("sales_preset_applied", agent_id=str(agent.id), preset=payload.preset)
     return _settings_view(agent, row)
+
+
+async def move_leads_for_new_stages(db: AsyncSession, agent_id, cfg: SalesConfig, moves: dict[str, str],
+                                    user: AdminUser) -> int:
+    """Never let a settings change leave leads in a stage that no longer exists.
+
+    The problem: the owner deletes "Site visit" while 4 leads sit in it. Those
+    leads would vanish from every stage column and every rule. So a stage
+    that still has leads can only be removed together with a choice of where
+    they go, and each moved lead records the move in its history. Changing the
+    kind of a stage that has leads (open to won, say) is refused: it would turn
+    open leads into sales nobody confirmed.
+    """
+    from sqlalchemy import func
+
+    from app.models.sales import SalesLead
+    from app.services.sales import leads as leads_mod
+
+    in_use = (await db.execute(select(SalesLead.stage, SalesLead.stage_kind, func.count())
+                               .where(SalesLead.agent_id == agent_id)
+                               .group_by(SalesLead.stage, SalesLead.stage_kind))).all()
+    new = {s.key: s for s in cfg.pipeline_stages}
+    missing, changed = [], []
+    for stage, kind, n in in_use:
+        if stage in new:
+            if new[stage].kind != kind:
+                changed.append({"stage": stage, "label": new[stage].label, "kind": kind,
+                                "new_kind": new[stage].kind, "leads": n})
+        elif stage not in moves:
+            missing.append({"stage": stage, "kind": kind, "leads": n})
+    if changed:
+        c = changed[0]
+        raise HTTPException(status_code=409, detail={
+            "code": "stage_kind_in_use", "stages": changed,
+            "message": f"\"{c['label']}\" has {c['leads']} lead(s) marked {c['kind']}. Its kind can't change to "
+                       f"{c['new_kind']} while they are in it. Add a new stage instead, or move them first."})
+    if missing:
+        raise HTTPException(status_code=409, detail={
+            "code": "stage_in_use", "stages": missing,
+            "message": "Some stages you removed still have leads. Choose where those leads should go."})
+    moved = 0
+    now = datetime.now(timezone.utc)
+    real_user = await db.get(AdminUser, user.id) if getattr(user, "id", None) else None
+    actor = leads_mod.Actor("owner", real_user.id if real_user else None,
+                            (real_user.full_name or real_user.email) if real_user else "Owner")
+    for old, target in moves.items():
+        rows = (await db.execute(select(SalesLead).where(SalesLead.agent_id == agent_id,
+                                                         SalesLead.stage == old))).scalars().all()
+        if not rows or old in new:
+            continue
+        to = new.get(target)
+        if to is None:
+            raise HTTPException(status_code=422, detail=f"\"{target}\" is not one of the new stages.")
+        for lead in rows:
+            if lead.stage_kind != to.kind:
+                raise HTTPException(status_code=422, detail=(
+                    f"Leads in \"{old}\" are {lead.stage_kind}. They can only move to a stage of the same kind, "
+                    f"not to \"{to.label}\" ({to.kind})."))
+            lead.stage, lead.stage_changed_at = to.key, now
+            leads_mod.activity(db, lead, "stage", actor, now, {"from": old, "to": to.key,
+                                                              "reason": "stage removed from the pipeline"})
+            moved += 1
+    if moved:
+        logger.info("sales_leads_moved_for_pipeline_change", agent_id=str(agent_id), moved=moved)
+    return moved
 
 
 async def _save(db: AsyncSession, agent: Agent, cfg: SalesConfig) -> SalesSettings:

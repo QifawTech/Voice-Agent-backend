@@ -112,6 +112,37 @@ class SchedulerService:
         except Exception as exc:
             logger.exception("whatsapp_template_sync_failed", error=str(exc))
 
+    async def run_sales_automation(self) -> None:
+        """
+        Sales Assistant follow-ups and broadcasts (phase 5), once a minute.
+
+        Lives here, in the one scheduler process, rather than in the API (two
+        workers would mean two clocks). Separate from the reminder tick: its
+        own tables, its own job, its own failures. A broken follow-up rule
+        can never delay Amma's 9pm tablet.
+
+        Queues messages only. The sales worker sends them, with its own
+        claim, retry and "uncertain" rules, and checks each one again first.
+        """
+        from datetime import datetime, timezone
+
+        from app.database import async_session_factory
+        from app.services.sales import broadcasts, followups
+
+        try:
+            redis = get_redis_sync()
+        except Exception:  # noqa: BLE001 — Redis only rings the worker's doorbell
+            redis = None
+        now = datetime.now(timezone.utc)
+        try:
+            result = await followups.run(async_session_factory, now=now, redis=redis)
+            result.update({f"broadcast_{k}": v for k, v in
+                           (await broadcasts.dispatch(async_session_factory, now=now, redis=redis)).items()})
+            if any(result.values()):
+                logger.info("sales_automation_pass", **{k: v for k, v in result.items() if v})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("sales_automation_failed", error=str(exc))
+
     async def run_standing_billing(self) -> None:
         """
         Raise today's standing invoices for every Vasool agent.
@@ -238,6 +269,14 @@ class SchedulerService:
             minutes=1,
             id="reminder_escalation",
             name="Escalation — climb the ladder on no answer",
+            **common,
+        )
+        self.scheduler.add_job(
+            self.run_sales_automation,
+            "interval",
+            minutes=1,
+            id="sales_automation",
+            name="Sales follow-ups and broadcasts — plan, check, queue",
             **common,
         )
         self.scheduler.add_job(

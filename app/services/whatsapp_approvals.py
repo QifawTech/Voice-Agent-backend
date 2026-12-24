@@ -184,6 +184,10 @@ def _read_template(item: dict) -> dict:
         "buttons": buttons,
         "meta_template_id": str(item.get("id") or "") or None,
         "rejected_reason": None if reason in (None, "NONE") else str(reason)[:100],
+        # Kept whole for the Sales Assistant's templates (headers, footers,
+        # every button type). The reminder engine reads only body and buttons.
+        "components": item.get("components") or [],
+        "parameter_format": (str(item.get("parameter_format") or "positional")).lower()[:12],
     }
 
 
@@ -221,7 +225,7 @@ async def sync(
 
     url = f"https://graph.facebook.com/{api_version}/{business_account_id}/message_templates"
     params = {
-        "fields": "id,name,language,status,category,components,rejected_reason",
+        "fields": "id,name,language,status,category,components,rejected_reason,parameter_format",
         "limit": "100",
     }
     headers = {"Authorization": f"Bearer {access_token}"}

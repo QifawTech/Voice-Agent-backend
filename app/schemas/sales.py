@@ -17,10 +17,14 @@ class SalesSettingsView(BaseModel):
 
 class SalesSettingsUpdate(BaseModel):
     config: dict
+    # Removing a stage that still has leads: where each of its leads goes.
+    # {"site_visit": "visit_booked"}. Without it, the save is refused.
+    stage_moves: dict[str, str] = Field(default_factory=dict)
 
 
 class ApplyPreset(BaseModel):
     preset: str = Field(min_length=1, max_length=60)
+    stage_moves: dict[str, str] = Field(default_factory=dict)
 
 
 class PresetView(BaseModel):
@@ -302,6 +306,8 @@ class CampaignAnalytics(BaseModel):
     campaigns: list[CampaignStats]
     not_from_campaigns: CampaignStats
     note: str
+    data: str = "real"  # "real" customers or "test" (Test chat); never both
+    data_note: str = ""
 
 
 # ---------------------------------------------------------------- phase 4: leads and inbox
@@ -509,3 +515,37 @@ class LeadAnalytics(BaseModel):
     by_campaign: list[CampaignLeadStats]
     definitions: dict[str, str]
     note: str
+    data: str = "real"
+    data_note: str = ""
+
+
+# ---------------------------------------------------------------- phase 4: overview
+
+
+class AttentionChat(BaseModel):
+    conversation_id: UUID
+    customer_name: str | None
+    customer_number: str
+    waiting_questions: int
+    oldest_question: str | None
+    waiting_since: datetime | None
+    taken_over: bool
+    lead_stage_label: str | None
+
+
+class SalesOverview(BaseModel):
+    data: str
+    data_note: str
+    since: datetime
+    until: datetime
+    leads: LeadAnalytics
+    campaigns: list[CampaignStats]
+    not_from_campaigns: CampaignStats
+    attention: list[AttentionChat]
+    attention_total: int
+    open_leads_now: int
+    open_leads_by_stage: list[StageCount]
+    # Phase 5 fills these; None means "not set up / nothing to measure".
+    followups: dict | None = None
+    broadcasts: dict | None = None
+    definitions: dict[str, str]

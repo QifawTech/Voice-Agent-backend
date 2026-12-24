@@ -167,7 +167,8 @@ class TappedButton:
 
 @dataclass(frozen=True)
 class Action:
-    type: Literal["send_text", "send_saved", "send_media", "send_link", "opt_out", "opt_in", "flag", "ask_ai"]
+    type: Literal["send_text", "send_saved", "send_media", "send_link", "opt_out", "opt_in", "flag", "ask_ai",
+                  "marketing_off", "marketing_on"]
     text: str | None = None
     dedupe_key: str | None = None
     reason: str | None = None
@@ -237,6 +238,20 @@ def _button_actions(cfg: SalesConfig, state: ChatState, msg: Incoming, button: T
         out = [Action("opt_out", reason=f"Tapped “{button.title}”")]
         if cfg.stop_reply:
             out.append(Action("send_text", text=_fill(cfg, state, cfg.stop_reply), dedupe_key=f"stop:{msg.id}"))
+        return out
+    if kind == "stop_promotions":
+        # Promotions only. The chat itself, and answers to the customer's own
+        # questions, carry on (phase 5).
+        out = [Action("marketing_off", reason=f"Tapped “{button.title}”")]
+        if cfg.automation.marketing_off_reply:
+            out.append(Action("send_text", text=_fill(cfg, state, cfg.automation.marketing_off_reply),
+                              dedupe_key=f"stop:{msg.id}"))
+        return out
+    if kind == "opt_in_marketing":
+        out = [Action("marketing_on", reason=f"Tapped “{button.title}”")]
+        if cfg.automation.marketing_on_reply:
+            out.append(Action("send_text", text=_fill(cfg, state, cfg.automation.marketing_on_reply),
+                              dedupe_key=f"start:{msg.id}"))
         return out
     return [Action("flag", reason=f"Tapped “{button.title}”, which has no action set.", code="setup_problem")]
 

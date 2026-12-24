@@ -248,6 +248,10 @@ class SalesConversation(Base):
                                        name="fk_sales_conversations_lead"),
         nullable=True,
     )
+    # Set when a person takes the chat over. Promotions (marketing follow-ups
+    # and broadcasts) stay off for this customer until a person turns them
+    # back on; handing the chat back to the AI does not (phase 5).
+    promotions_paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     needs_attention: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     attention_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 

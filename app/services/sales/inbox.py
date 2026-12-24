@@ -108,6 +108,11 @@ async def take_over(db, conversation: SalesConversation, actor: leads.Actor, now
     conversation.taken_over_at = now
     conversation.taken_over_by = actor.user_id
     withdrawn = await _withdraw_automatic(db, conversation.id, now)
+    # Phase 5: waiting follow-ups and broadcast messages for this customer are
+    # cancelled, and promotions stay paused even after the AI is resumed.
+    from app.services.sales import automation
+
+    await automation.on_takeover(db, conversation, now)
     lead = await leads.current_lead(db, conversation)
     if lead is not None:
         leads.activity(db, lead, "taken_over", actor, now, {"withdrawn_replies": withdrawn})
@@ -131,7 +136,7 @@ def can_reply(conversation: SalesConversation, contact: SalesContact, agent, now
     if not window_open(conversation.last_inbound_at, now):
         return False, "window_closed", (
             "More than 24 hours have passed since the customer last wrote. WhatsApp only allows an "
-            "approved template message now. Template follow-ups arrive in a later phase.")
+            "approved template message now. Choose one under “Send a template”.")
     simulated = conversation.is_simulated or contact.is_simulated or contact.wa_id.startswith("sim-")
     if not simulated and not own_whatsapp(agent).ready:
         return False, "not_connected", "Connect this business's own WhatsApp number in Channel config first."

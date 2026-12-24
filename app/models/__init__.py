@@ -37,11 +37,25 @@ from app.models.sales import (
     SalesSavedMessage,
     SalesSettings,
 )
+from app.models.sales_automation import (
+    SalesBroadcast,
+    SalesBroadcastRecipient,
+    SalesConsentEvent,
+    SalesFollowup,
+    SalesFollowupRule,
+    SalesTemplate,
+)
 from app.models.sub_tenant import SubTenant
 from app.models.tenant_tool import TenantTool
 from app.models.whatsapp_template_status import WhatsAppTemplateStatus, WhatsAppTemplateSync
 
 __all__ = [
+    "SalesBroadcast",
+    "SalesBroadcastRecipient",
+    "SalesConsentEvent",
+    "SalesFollowup",
+    "SalesFollowupRule",
+    "SalesTemplate",
     "Account",
     "SubTenant",
     "TenantTool",

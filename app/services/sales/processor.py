@@ -66,7 +66,7 @@ from app.models.sales import (
     SalesMessage,
     SalesSettings,
 )
-from app.services.sales import campaigns, catalog, leads, memory, notify
+from app.services.sales import automation, campaigns, catalog, consent, leads, memory, notify, templates
 from app.services.sales.ai import get_llm, run_turn
 from app.services.sales.config import SalesConfig, read_config, render
 from app.services.sales.decision import ChatState, Incoming, TappedButton, decide, is_stop
@@ -312,6 +312,15 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                 # assistant would send anyone who writes in.
                 ctx = None
             await _lead_step(db, message, conversation, contact, agent, cfg, state, now)
+            if message.kind != "reaction":
+                # Phase 5: a reply cancels follow-ups that were waiting for one,
+                # and credits the template or broadcast it answers.
+                # A STOP is not a "reply": the opt-out below cancels everything
+                # with its own reason, and it counts as an unsubscribe.
+                await automation.on_customer_message(
+                    db, conversation, message, now,
+                    stopping=message.kind == "text" and is_stop(message.body, cfg.extra_stop_words))
+                payload = message.payload or {}
             msg_cfg = _campaign_cfg(cfg, ctx)
             msg_state = replace(state, campaign_entry=entry and ctx is not None, prefilled=prefilled)
             tapped = None
@@ -319,6 +328,11 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                 found = await find_button(db, conversation.agent_id, button_id)
                 if found:
                     tapped = TappedButton(found.id, found.title, found.action)
+                else:
+                    # A quick-reply button on one of this business's templates (phase 5).
+                    tb = await templates.find_button(db, conversation.agent_id, button_id, message.body)
+                    if tb:
+                        tapped = TappedButton(tb.id, tb.title, tb.action)
             needs_ai = None
             for action in decide(msg_cfg, msg_state, incoming, tapped):
                 if action.type == "ask_ai":
@@ -326,19 +340,32 @@ async def _decide_claimed(session_factory, conversation_id, claimed, *, now, rep
                 elif action.type == "opt_out":
                     contact.opted_out_at = now
                     contact.opt_out_reason = action.reason
+                    await consent.on_stop(db, contact, reason=action.reason or "STOP", now=now, message_id=message.id)
+                    await automation.on_opt_out(db, contact, now)
                     report.opted_out = True
                     state = replace(state, opted_out=True)
                     msg_state = replace(msg_state, opted_out=True)
                 elif action.type == "opt_in":
-                    # The customer's own START is consent: record it, with when
-                    # and how, so promotions may resume. The old STOP stays in
-                    # opt_out_reason's history line.
+                    # START lifts the STOP. It gives back marketing consent only
+                    # if they had it before the STOP (a resubscription); someone
+                    # who never agreed to offers has not agreed now (phase 5,
+                    # consent.on_start). Both are recorded.
                     contact.opted_out_at = None
-                    contact.marketing_opt_in_at = now
-                    contact.marketing_opt_in_source = "customer sent START on WhatsApp"
                     contact.opt_out_reason = f"{contact.opt_out_reason or 'STOP'}; resumed by START {now:%Y-%m-%d}"[:1000]
+                    await consent.on_start(db, contact, now=now, message_id=message.id, text=message.body or "")
                     state = replace(state, opted_out=False)
                     msg_state = replace(msg_state, opted_out=False)
+                elif action.type == "marketing_off":
+                    consent.revoke(db, contact, source="template_button", reason=action.reason or "", now=now,
+                                   message_id=message.id)
+                    await automation.on_opt_out(db, contact, now, marketing_only=True)
+                elif action.type == "marketing_on":
+                    if contact.opted_out_at is None:
+                        consent.grant(db, contact, source="customer_button",
+                                      scope=render(cfg.automation.consent_scope, business_name=cfg.business.name,
+                                                   customer_name=None),
+                                      evidence=f"{action.reason} (message {message.wa_message_id or message.id})",
+                                      now=now, message_id=message.id)
                 elif action.type == "flag":
                     await _needs_human(db, conversation, action.reason, now, cfg=cfg,
                                        question=message.body or f"[{message.kind}]", code=action.code,

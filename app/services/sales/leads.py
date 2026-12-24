@@ -184,8 +184,30 @@ def _value(lead: SalesLead, key: str):
     return entry.get("value") if isinstance(entry, dict) else None
 
 
-def condition_holds(cond, lead: SalesLead) -> bool:
-    v = _value(lead, cond.field)
+def _trusted_value(lead: SalesLead, key: str, min_source: str):
+    """The value, but only if it came from a source at least this sure.
+
+    The problem: the assistant reads "around 5k?" as Budget 5,000. If that
+    reading alone could qualify the lead, a guess would look like a fact the
+    customer gave. So an AI reading counts only where the business allows it.
+    """
+    entry = (lead.fields or {}).get(key)
+    if not isinstance(entry, dict):
+        return None
+    if RANK.get(entry.get("source"), 0) < RANK[min_source]:
+        return None
+    return entry.get("value")
+
+
+def _field_trust(cfg: SalesConfig | None, key: str) -> str:
+    if cfg is None:
+        return "customer"
+    d = next((f for f in cfg.lead_fields if f.key == key), None)
+    return d.trust if d is not None else "customer"
+
+
+def condition_holds(cond, lead: SalesLead, cfg: SalesConfig | None = None) -> bool:
+    v = _trusted_value(lead, cond.field, cond.min_source or _field_trust(cfg, cond.field))
     if cond.op == "present":
         return _present(v)
     if not _present(v):
@@ -211,10 +233,10 @@ def is_qualified(cfg: SalesConfig, lead: SalesLead) -> bool | None:
     business marked no field as required: then "qualified" is not defined
     for it, and analytics says so instead of showing zero.
     """
-    required = [f.key for f in cfg.lead_fields if f.required_to_qualify]
+    required = [f for f in cfg.lead_fields if f.required_to_qualify]
     if not required:
         return None
-    return all(_present(_value(lead, k)) for k in required)
+    return all(_present(_trusted_value(lead, f.key, f.trust)) for f in required)
 
 
 # ---------------------------------------------------------------- history
@@ -440,7 +462,7 @@ def evaluate(db, lead: SalesLead, cfg: SalesConfig, now: datetime) -> str | None
         if target is None or target.kind != "open" or not target.ai_may_set:
             continue
         idx = cfg.stage_index(rule.stage)
-        if idx > best_index and all(condition_holds(c, lead) for c in rule.all):
+        if idx > best_index and all(condition_holds(c, lead, cfg) for c in rule.all):
             best, best_index = (rule.stage, n), idx
     if best is None:
         return None
@@ -582,12 +604,17 @@ def _fmt(d: FieldDef, v) -> str:
     return str(v)
 
 
-def detail_lines(cfg: SalesConfig, lead: SalesLead) -> list[str]:
+def detail_lines(cfg: SalesConfig, lead: SalesLead, sources: tuple[str, ...] | None = None,
+                 mark_ai: bool = False) -> list[str]:
     out = []
     for f in cfg.lead_fields:
-        v = _value(lead, f.key)
-        if _present(v):
-            out.append(f"{f.label}: {_fmt(f, v)}")
+        entry = (lead.fields or {}).get(f.key)
+        if not isinstance(entry, dict) or not _present(entry.get("value")):
+            continue
+        if sources is not None and entry.get("source") not in sources:
+            continue
+        note = " (AI reading, not confirmed)" if mark_ai and entry.get("source") == "ai" else ""
+        out.append(f"{f.label}: {_fmt(f, entry['value'])}{note}")
     return out
 
 
@@ -597,10 +624,11 @@ def summary(cfg: SalesConfig, lead: SalesLead, *, offering_names: list[str], ope
     parts = [f"Stage: {stage.label if stage else lead.stage}."]
     if offering_names:
         parts.append("Asked about: " + ", ".join(offering_names[:5]) + ("…" if len(offering_names) > 5 else "") + ".")
-    details = detail_lines(cfg, lead)
+    details = detail_lines(cfg, lead, mark_ai=True)
     if details:
         parts.append("; ".join(details) + ".")
-    missing = [f.label for f in cfg.lead_fields if f.required_to_qualify and not _present(_value(lead, f.key))]
+    missing = [f.label for f in cfg.lead_fields
+               if f.required_to_qualify and not _present(_trusted_value(lead, f.key, f.trust))]
     if missing:
         parts.append("Still needed to qualify: " + ", ".join(missing) + ".")
     if open_questions:
@@ -614,9 +642,18 @@ def memory_lines(cfg: SalesConfig, lead: SalesLead | None, open_questions: list[
     """What the assistant is reminded of about this customer, each turn."""
     lines = []
     if lead is not None:
-        details = detail_lines(cfg, lead)
-        if details:
-            lines.append("Details the customer gave: " + "; ".join(details))
+        # Kept apart so the assistant never treats its own guess as something
+        # the customer said, or something said as something confirmed.
+        confirmed = detail_lines(cfg, lead, ("owner",))
+        said = detail_lines(cfg, lead, ("customer",))
+        guessed = detail_lines(cfg, lead, ("ai",))
+        if confirmed:
+            lines.append("Confirmed by the business: " + "; ".join(confirmed))
+        if said:
+            lines.append("The customer said: " + "; ".join(said))
+        if guessed:
+            lines.append("Your own earlier reading, NOT confirmed by the customer (check before relying on it): "
+                         + "; ".join(guessed))
     if open_questions:
         lines.append("Questions already passed to the owner: " + "; ".join(open_questions[-5:]))
     return lines

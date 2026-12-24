@@ -54,6 +54,8 @@ from app.schemas.sales import (
     CampaignView,
 )
 from app.services.sales import campaigns as cmp
+from app.services.sales import scope as scope_mod
+from app.services.sales.scope import DataScope
 from app.services.sales.config import read_config
 
 logger = get_logger(__name__)
@@ -358,11 +360,12 @@ NOTE = ("Enquiries are not sales. A conversion counts only when a person marks t
 
 @router.get("/campaign-analytics", response_model=CampaignAnalytics)
 async def campaign_analytics(agent_id: UUID, since: datetime | None = None, until: datetime | None = None,
+                             data: DataScope = "real",
                              current_user: AdminUser = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     agent = await _require_sales_agent(agent_id, current_user, db)
-    stats = await compute_analytics(db, agent.id, since=since, until=until)
+    stats = await compute_analytics(db, agent.id, since=since, until=until, scope=data)
     return CampaignAnalytics(since=since, until=until, definitions=DEFINITIONS, campaigns=stats[0],
-                             not_from_campaigns=stats[1], note=NOTE)
+                             not_from_campaigns=stats[1], note=NOTE, data=data, data_note=scope_mod.SCOPE_NOTE[data])
 
 
 def _window(column, since, until):
@@ -374,14 +377,20 @@ def _window(column, since, until):
     return conds
 
 
-async def compute_analytics(db, agent_id, *, since=None, until=None) -> tuple[list[CampaignStats], CampaignStats]:
-    """Every number on the campaign dashboard, worked out from stored rows only."""
+async def compute_analytics(db, agent_id, *, since=None, until=None,
+                            scope: "DataScope" = "real") -> tuple[list[CampaignStats], CampaignStats]:
+    """Every number on the campaign dashboard, worked out from stored rows only.
+
+    Real customers and Test chat are counted apart, never together (scope.py).
+    """
+    who = scope_mod.contacts(agent_id, scope)
+    chats = scope_mod.conversations(agent_id, scope)
     now = _now()
     campaigns = (await db.execute(select(SalesCampaign).where(SalesCampaign.agent_id == agent_id)
                                   .order_by(SalesCampaign.created_at))).scalars().all()
     T = SalesCampaignTouch
     tw = _window(T.at, since, until)
-    base = [T.agent_id == agent_id, *tw]
+    base = [T.agent_id == agent_id, T.contact_id.in_(who), *tw]
 
     enquiry_rows = (await db.execute(
         select(T.campaign_id, func.count(), func.count(distinct(T.contact_id)))
@@ -402,14 +411,15 @@ async def compute_analytics(db, agent_id, *, since=None, until=None) -> tuple[li
     M = SalesMessage
     mw = _window(M.created_at, since, until)
     inbound = dict((await db.execute(
-        select(M.campaign_id, func.count()).where(M.agent_id == agent_id, M.direction == "in", *mw)
+        select(M.campaign_id, func.count()).where(M.agent_id == agent_id, M.direction == "in",
+                                                  M.conversation_id.in_(chats), *mw)
         .group_by(M.campaign_id))).all())
     Reply = M.__table__.alias("reply")
     Inb = M.__table__.alias("inb")
     replies = dict((await db.execute(
         select(Inb.c.campaign_id, func.count(Reply.c.id))
         .select_from(Reply.join(Inb, Reply.c.reply_to_id == Inb.c.id))
-        .where(Reply.c.agent_id == agent_id, Reply.c.direction == "out",
+        .where(Reply.c.agent_id == agent_id, Reply.c.direction == "out", Reply.c.conversation_id.in_(chats),
                Reply.c.status.in_(("queued", "sending", "sent", "delivered", "read")),
                *(_window(Reply.c.created_at, since, until)))
         .group_by(Inb.c.campaign_id))).all())
@@ -429,14 +439,15 @@ async def compute_analytics(db, agent_id, *, since=None, until=None) -> tuple[li
     A = SalesAttentionEvent
     human = dict((await db.execute(
         select(A.campaign_id, func.count(distinct(A.conversation_id)))
-        .where(A.agent_id == agent_id, *(_window(A.at, since, until))).group_by(A.campaign_id))).all())
+        .where(A.agent_id == agent_id, A.conversation_id.in_(chats), *(_window(A.at, since, until)))
+        .group_by(A.campaign_id))).all())
 
     from app.models.sales import SalesLead
 
     L = SalesLead
     lead_rows = (await db.execute(
         select(L.first_campaign_id, func.count(), func.count().filter(L.stage_kind == "won"))
-        .where(L.agent_id == agent_id, *(_window(L.created_at, since, until)))
+        .where(L.agent_id == agent_id, L.contact_id.in_(who), *(_window(L.created_at, since, until)))
         .group_by(L.first_campaign_id))).all()
     lead_counts = {r[0]: (r[1], r[2]) for r in lead_rows}
 

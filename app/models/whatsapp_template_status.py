@@ -46,6 +46,12 @@ class WhatsAppTemplateStatus(Base):
     body: Mapped[str | None] = mapped_column(Text, nullable=True)
     buttons: Mapped[list | None] = mapped_column(JSON, nullable=True)
     meta_template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Meta's full component list (header, body, footer, buttons), as Meta
+    # returned it, so the Sales Assistant can fill every variable. Older rows
+    # (synced before this column) are empty until the next sync.
+    components: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # "positional" ({{1}}) or "named" ({{first_name}}).
+    parameter_format: Mapped[str | None] = mapped_column(String(12), nullable=True)
     rejected_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
     synced_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -921,6 +921,15 @@ async def test_custom_config(w: World):
     base = f"/api/v1/agents/{w.shop_b.id}/sales"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as http:
         r = await http.put(f"{base}/settings", json={"config": custom})
+        # Shop B already has a lead in its old first stage, "new". Removing that
+        # stage is refused until its leads are given a new stage.
+        check("removing a stage that still has leads is refused, with the stage named",
+              r.status_code == 409 and r.json()["detail"]["code"] == "stage_in_use"
+              and r.json()["detail"]["stages"][0]["stage"] == "new", r.text[:200])
+        r = await http.put(f"{base}/settings", json={"config": custom, "stage_moves": {"new": "booked"}})
+        check("moving open leads into a won stage is refused (no sale nobody confirmed)",
+              r.status_code == 422 and "same kind" in r.text, r.text[:200])
+        r = await http.put(f"{base}/settings", json={"config": custom, "stage_moves": {"new": "enquiry"}})
         cfg = r.json().get("config", {})
         check("a hand-made configuration is accepted", r.status_code == 200, r.text[:150])
         check("its own lead fields are kept",

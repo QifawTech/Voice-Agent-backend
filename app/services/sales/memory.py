@@ -77,6 +77,13 @@ def _customer_line(m: SalesMessage) -> str:
 def _business_line(m: SalesMessage) -> str:
     p = m.payload or {}
     parts = []
+    auto = p.get("automation") or {}
+    if p.get("template"):
+        why = (f" by the follow-up rule “{auto.get('rule')}”" if auto.get("kind") == "followup" else
+               f" in the broadcast “{auto.get('broadcast')}”" if auto.get("kind") == "broadcast" else "")
+        parts.append(f"[Sent the approved template “{p['template'].get('name')}”{why}]")
+    elif auto.get("kind") == "followup":
+        parts.append(f"[Automatic follow-up, rule “{auto.get('rule')}”]")
     if p.get("saved_message_name"):
         parts.append(f"[Sent saved message “{p['saved_message_name']}”]")
     elif m.sender == "human":

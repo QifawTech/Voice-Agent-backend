@@ -60,6 +60,13 @@ REASONS = {
     131031: "This WhatsApp account is locked.",
     190: "The WhatsApp access token has expired or is wrong.",
     368: "This number is temporarily blocked by WhatsApp for policy reasons.",
+    # Templates and promotions (phase 5). None of these is retried: sending
+    # again straight away would fail the same way.
+    131049: "WhatsApp held back this promotion: this customer has had many marketing messages lately.",
+    132000: "The template's blanks did not match what Meta approved. Check its mapping under Messages.",
+    132001: "Meta has no template with this name and language. Read templates from Meta again.",
+    132015: "Meta has paused this template (low quality). Choose another one.",
+    132016: "Meta has disabled this template. Choose another one.",
 }
 
 

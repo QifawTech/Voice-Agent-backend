@@ -12,7 +12,7 @@
        "description_for_ai": "The plan they are interested in.", "required_to_qualify": true},
       {"key": "start_date", "label": "Wants to start", "type": "text",
        "description_for_ai": "When they want to start, in their words."},
-      {"key": "trial_wanted", "label": "Wants a trial", "type": "boolean",
+      {"key": "trial_wanted", "label": "Wants a trial", "type": "boolean", "trust": "ai",
        "description_for_ai": "Whether they asked for a trial."}
     ],
     "pipeline_stages": [

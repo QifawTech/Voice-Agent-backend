@@ -773,9 +773,10 @@ async def test_opt_out(w: World):
           conv.needs_attention and "opting out" in (conv.attention_reason or ""), conv.attention_reason)
     _, new = await chat.send("START")
     contact = await chat.contact()
-    check("START is her own consent: recorded with when and how",
-          contact.opted_out_at is None and contact.marketing_opt_in_at is not None
-          and "START" in (contact.marketing_opt_in_source or ""), contact.marketing_opt_in_source)
+    # Phase 5: START lifts the STOP. It is not a yes to promotions for
+    # someone who never gave one (consent.on_start).
+    check("START lifts her STOP; it is not marketing consent she never gave",
+          contact.opted_out_at is None and contact.marketing_opt_in_at is None, contact.marketing_opt_in_source)
     check("and she gets one confirmation", [m.body for m in new] ==
           ["Welcome back! You'll get messages from Kanchi Silks again. Reply STOP any time to stop."],
           [m.body for m in new])
@@ -809,7 +810,17 @@ async def test_human_in_campaign(w: World):
 async def test_analytics(w: World):
     print("\n15. Analytics: every number matches what happened above")
     async with w.http() as http:
-        stats = (await http.get(f"/api/v1/agents/{w.retail.id}/sales/campaign-analytics")).json()
+        # Every customer in this suite writes through Test chat (so nothing can
+        # reach WhatsApp). Their numbers are therefore under data=test; the
+        # default view is real customers only, and must show none of them.
+        real = (await http.get(f"/api/v1/agents/{w.retail.id}/sales/campaign-analytics")).json()
+        stats = (await http.get(f"/api/v1/agents/{w.retail.id}/sales/campaign-analytics",
+                                params={"data": "test"})).json()
+    real_diw = next(c for c in real["campaigns"] if c["code"] == "DIW25")
+    check("default view is real customers only: Test chat enquiries are left out",
+          real["data"] == "real" and real_diw["enquiries"] == 0 and real_diw["leads"] == 0
+          and real["not_from_campaigns"]["messages_from_customers"] == 0, real_diw)
+    check("the Test chat view says what it is", stats["data"] == "test" and "Test chat" in stats["data_note"])
     by = {c["code"]: c for c in stats["campaigns"]}
     diw, web = by["DIW25"], by["WEB10"]
     # DIW25 enquiries: Priya, Meena (ad), simulator (ad), Ravi (later), Gita, Kala (opted out, still wrote).
@@ -851,7 +862,7 @@ async def test_analytics(w: World):
 async def http_get_window(w, since):
     async with w.http() as http:
         return (await http.get(f"/api/v1/agents/{w.retail.id}/sales/campaign-analytics",
-                               params={"since": since.isoformat()})).json()
+                               params={"since": since.isoformat(), "data": "test"})).json()
 
 
 async def test_history_rules(w: World):
@@ -875,7 +886,7 @@ async def test_history_rules(w: World):
           ["Vanakkam, Mala! Welcome to Kanchi Silks."], [m.body for m in new])
     async with w.http() as http:
         await http.post(f"{r}/campaigns/{w.ids['DIW25']}/restore")
-        stats = (await http.get(f"{r}/campaign-analytics")).json()
+        stats = (await http.get(f"{r}/campaign-analytics", params={"data": "test"})).json()
     diw = next(c for c in stats["campaigns"] if c["code"] == "DIW25")
     check("the history of an archived campaign is kept", diw["enquiries"] == 6, diw["enquiries"])
 

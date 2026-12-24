@@ -182,6 +182,14 @@ def _media_refs(wire: dict) -> list[tuple[dict, str]]:
         part = header.get(key)
         if isinstance(part, dict) and part.get("media_ref"):
             found.append((part, part["media_ref"]))
+    # A template's media header (phase 5).
+    for component in (wire.get("template") or {}).get("components") or []:
+        if component.get("type") != "header":
+            continue
+        for param in component.get("parameters") or []:
+            part = param.get(param.get("type") or "")
+            if isinstance(part, dict) and part.get("media_ref"):
+                found.append((part, part["media_ref"]))
     return found
 
 
@@ -263,6 +271,26 @@ async def deliver_one(session_factory, message_id, *, sender: Sender, now=None) 
 
     # ---- step 1: claim it, and commit the claim BEFORE touching the network
     async with session_factory() as db:
+        where = (await db.execute(select(SalesMessage.conversation_id, SalesMessage.agent_id)
+                                  .where(SalesMessage.id == message_id))).one_or_none()
+        if where is None:
+            await db.rollback()
+            return "not_queued"
+        # Lock the chat FIRST, then the reply: the same order as a takeover
+        # (chat, then its waiting replies). Locking in the opposite order let a
+        # takeover and a send each hold what the other needed (a deadlock), and
+        # the database then killed one of them. A shared lock: sends to one chat
+        # do not wait for each other, but a takeover is either fully before
+        # this check or fully after it. Never half-seen.
+        conversation = (
+            await db.execute(
+                select(SalesConversation)
+                .options(selectinload(SalesConversation.contact))
+                .where(SalesConversation.id == where.conversation_id,
+                       SalesConversation.agent_id == where.agent_id)
+                .with_for_update(of=SalesConversation, read=True)
+            )
+        ).scalar_one()
         claimed = (
             await db.execute(
                 update(SalesMessage)
@@ -277,18 +305,6 @@ async def deliver_one(session_factory, message_id, *, sender: Sender, now=None) 
             return "not_queued"  # another worker has it, or it is already done
 
         message = await db.get(SalesMessage, message_id)
-        conversation = (
-            await db.execute(
-                select(SalesConversation)
-                .options(selectinload(SalesConversation.contact))
-                .where(SalesConversation.id == message.conversation_id,
-                       SalesConversation.agent_id == message.agent_id)
-                # A shared lock: sends to one chat do not wait for each other,
-                # but a takeover (which locks the chat) is either fully before
-                # this check or fully after it. Never half-seen.
-                .with_for_update(of=SalesConversation, read=True)
-            )
-        ).scalar_one()
         agent = (
             await db.execute(select(Agent).where(Agent.id == message.agent_id))
         ).scalar_one()
@@ -297,15 +313,35 @@ async def deliver_one(session_factory, message_id, *, sender: Sender, now=None) 
         simulated = conversation.is_simulated or contact.is_simulated or contact.wa_id.startswith("sim-")
         refusal = None
         wa = None
+        automation_ref = (message.payload or {}).get("automation")
         if (conversation.mode == "human" and message.sender in AUTOMATIC_SENDERS
                 and not is_required_ack(message)):
             # Taken over after this was written down, before it was sent.
             message.status = OUT_CANCELLED
             message.error_code, message.error = "taken_over", "The owner took this chat over before it was sent."
+            from app.services.sales import automation as automation_mod
+
+            await automation_mod.stop_item(db, automation_ref, message_id, "owner_took_over",
+                                           automation_mod.REASONS["owner_took_over"], now)
             await db.commit()
             logger.info("sales_reply_withdrawn", message_id=str(message_id))
             return OUT_CANCELLED
-        if not window_open(conversation.last_inbound_at, now):
+        if automation_ref:
+            # A follow-up or broadcast message: everything is checked once
+            # more, now, under the chat lock (phase 5). Whatever changed since
+            # it was queued (a STOP, a reply, a won lead) stops it here.
+            from app.services.sales import automation as automation_mod
+
+            stop = await automation_mod.recheck_at_send(db, message, conversation, contact, now)
+            if stop is not None:
+                message.status = OUT_CANCELLED
+                message.error_code, message.error = stop[0][:40], stop[1]
+                await automation_mod.stop_item(db, automation_ref, message_id, stop[0], stop[1], now)
+                await db.commit()
+                logger.info("sales_automation_stopped_at_send", message_id=str(message_id), code=stop[0])
+                return OUT_CANCELLED
+        is_template = ((message.payload or {}).get("wire") or {}).get("type") == "template"
+        if not is_template and not window_open(conversation.last_inbound_at, now):
             refusal = ("window_closed",
                        "More than 24 hours since the customer last wrote, so only an "
                        "approved template may be sent.")
@@ -322,6 +358,11 @@ async def deliver_one(session_factory, message_id, *, sender: Sender, now=None) 
             message.status = OUT_FAILED
             message.failed_at = now
             message.error_code, message.error = refusal
+            if automation_ref:
+                from app.services.sales import automation as automation_mod
+
+                await automation_mod.sync_from_message(db, automation_ref, message_id, OUT_FAILED, now,
+                                                       code=refusal[0], reason=refusal[1])
             await db.commit()
             logger.info("sales_reply_not_sent", message_id=str(message_id), reason=refusal[0])
             return OUT_FAILED
@@ -393,6 +434,13 @@ async def deliver_one(session_factory, message_id, *, sender: Sender, now=None) 
                 .where(SalesConversation.id == conversation_id)
                 .values(last_outbound_at=now, updated_at=now)
             )
+        if automation_ref:
+            from app.services.sales import automation as automation_mod
+
+            final = (await db.execute(select(SalesMessage.status, SalesMessage.error_code, SalesMessage.error)
+                                      .where(SalesMessage.id == message_id))).one()
+            await automation_mod.sync_from_message(db, automation_ref, message_id, final.status, now,
+                                                   code=final.error_code, reason=final.error)
         await db.commit()
 
     logger.info("sales_reply_delivery", message_id=str(message_id), status=new_status,

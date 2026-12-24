@@ -59,6 +59,12 @@ class FieldDef(BaseModel):
     # knowing its words. A builder's "Budget" and a college's "Fee budget"
     # are both role "budget". At most one field per role.
     role: Literal["budget", "expected_date", "requirements"] | None = None
+    # Lead fields only: how sure we must be before this detail counts toward
+    # "qualified" and the stage rules. "customer" (the default): the customer
+    # said it in their own words, or a person confirmed it. "owner": only a
+    # person's confirmation counts. "ai": the assistant's reading is enough.
+    # An AI reading below this level is still shown, marked "not confirmed".
+    trust: Literal["ai", "customer", "owner"] = "customer"
 
     @field_validator("key")
     @classmethod
@@ -112,6 +118,9 @@ class Condition(BaseModel):
     field: str
     op: Literal["present", "equals", "in", "gte", "lte"] = "present"
     value: Any = None
+    # The weakest source this condition accepts. Left out: the field's own
+    # "trust" setting.
+    min_source: Literal["ai", "customer", "owner"] | None = None
 
 
 class QualificationRule(BaseModel):
@@ -165,6 +174,56 @@ DEFAULT_STOP_REPLY = (
 )
 
 
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+class Automation(BaseModel):
+    """
+    Phase 5: the limits every follow-up and broadcast obeys.
+
+    The problem: a follow-up at 6am, or four messages in one day from one
+    shop, is how a business gets blocked by its customers (and its WhatsApp
+    quality rating drops). These limits apply whatever a rule says.
+    """
+
+    # The business's own clock. Quiet hours and "at 10:00" mean this zone.
+    timezone: str = Field(default="Asia/Kolkata", max_length=64)
+    quiet_start: str = "21:00"
+    quiet_end: str = "09:00"
+    # Automated messages (follow-ups and broadcasts) one customer can get in
+    # any 24 hours, from this business.
+    daily_limit: int = Field(default=2, ge=1, le=10)
+    # Broadcast sending speed (recipients a minute), unless a broadcast says less.
+    broadcast_per_minute: int = Field(default=30, ge=1, le=600)
+    # What a customer agrees to when they tap an "opt in" button: stored with
+    # their consent so it can be shown later.
+    consent_scope: str = Field(default="Offers and news from {business_name} on WhatsApp", max_length=300)
+    marketing_on_reply: str = Field(
+        default="Thank you! You'll get offers and news from {business_name} here. Reply STOP any time to stop.",
+        max_length=1024)
+    marketing_off_reply: str = Field(
+        default="Done. You won't get offers from {business_name} any more. You can still message us any time.",
+        max_length=1024)
+
+    @field_validator("timezone")
+    @classmethod
+    def _zone(cls, v: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(f"“{v}” is not a time zone (for example Asia/Kolkata).") from None
+        return v
+
+    @field_validator("quiet_start", "quiet_end")
+    @classmethod
+    def _time(cls, v: str) -> str:
+        if not _HHMM.match(v or ""):
+            raise ValueError("Quiet hours are written as HH:MM, for example 21:00.")
+        return v
+
+
 class SalesConfig(BaseModel):
     """Everything one sales agent is configured with."""
 
@@ -212,6 +271,9 @@ class SalesConfig(BaseModel):
     # mailbox (Channel config), else the platform's.
     notify_on_escalation: bool = False
     notify_email: str = Field(default="", max_length=254)
+
+    # ---- phase 5: follow-ups and broadcasts
+    automation: Automation = Field(default_factory=Automation)
 
     # What a campaign can be for (phase 3). Stored per business.
     campaign_objectives: list[ObjectiveDef] = Field(
@@ -314,9 +376,28 @@ def read_config(raw: dict | None) -> SalesConfig:
 def validate_config(raw: dict) -> SalesConfig:
     """The strict path, used on save. Raises ValueError with one sentence."""
     try:
-        return SalesConfig.model_validate(raw)
+        cfg = SalesConfig.model_validate(raw)
     except ValueError as exc:
         raise ValueError(_first_message(exc)) from None
+    _check_reachable_trust(cfg)
+    return cfg
+
+
+def _check_reachable_trust(cfg: SalesConfig) -> None:
+    """Refuse a setting that could never be met.
+
+    A yes/no answer cannot be matched to the customer's own words ("yes" is
+    too short to find reliably), so it is either the assistant's reading or a
+    person's confirmation. A yes/no detail set to count only "when the
+    customer says it" would then never count, and its rule would never fire.
+    Checked on save only, so an older saved setting keeps working.
+    """
+    used = {c.field for r in cfg.qualification_rules for c in r.all if c.min_source in (None, "customer")}
+    for f in cfg.lead_fields:
+        if f.type == "boolean" and f.trust == "customer" and (f.required_to_qualify or f.key in used):
+            raise ValueError(
+                f"“{f.label}” is a yes/no detail, which can't be matched to the customer's own words. Choose "
+                "“An AI reading is enough” or “Counts only once a person confirms” for it.")
 
 
 def _first_message(exc: Exception) -> str:

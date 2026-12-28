@@ -1273,11 +1273,38 @@ async def test_export_overview(w: World):
     check("Overview: every section has a written definition", set(ov["definitions"]) >= {"attention", "open_leads_now"})
 
 
+async def test_tidied_words(w: World):
+    print("\n2b. The assistant tidies her words: still hers, so the lead still moves on")
+    # Found by hand in Test chat: she wrote "for my sister's wedding", the AI
+    # saved "for sister's wedding", the dropped "my" marked it the AI's
+    # guess, and her lead sat at New with both details known.
+    chat = Chat(w, "retail", "1003", name="Priya T")
+    await chat.send("I need a silk saree for my sister's wedding, budget under 5000. What do you have?",
+                    llm=ScriptLLM(saver({"product_interest": "silk saree for sister's wedding", "budget": 5000})))
+    lead = await chat.lead()
+    check("a filler word dropped by the assistant: still marked 'customer'",
+          sources(lead).get("product_interest") == "customer", lead.fields)
+    check("so the rule moves her lead to Interested, and she is qualified",
+          lead.stage == "interested" and lead.qualified_at is not None, (lead.stage, lead.qualified_at))
+
+    other = Chat(w, "retail", "1004", name="Meena")
+    await other.send("I need a silk saree for my sister's wedding, budget under 5000.",
+                     llm=ScriptLLM(saver({"product_interest": "Kanchipuram silk saree", "budget": 5000})))
+    lead = await other.lead()
+    check("a word she never wrote ('Kanchipuram'): marked 'ai', and the lead stays New",
+          sources(lead).get("product_interest") == "ai" and lead.stage != "interested", (lead.stage, lead.fields))
+
+    d = next(f for f in load_preset("retail_showroom").lead_fields if f.key == "product_interest")
+    check("Tamil words are matched whole: same words yes, a new word no",
+          leads.stated_by_customer(d, "கல்யாண புடவை", ["எனக்கு கல்யாண புடவை வேண்டும்"])
+          and not leads.stated_by_customer(d, "பட்டு புடவை", ["எனக்கு கல்யாண புடவை வேண்டும்"]))
+
+
 async def main() -> int:
     w = World()
     await w.setup()
     try:
-        for t in (test_opening, test_capture, test_no_confirmations, test_stages, test_escalations,
+        for t in (test_opening, test_capture, test_tidied_words, test_no_confirmations, test_stages, test_escalations,
                   test_takeover, test_manual, test_inbox, test_isolation, test_backfill, test_analytics,
                   test_pipelines, test_no_wasted_ai, test_concurrency, test_export_overview):
             try:

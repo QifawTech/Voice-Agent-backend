@@ -172,7 +172,26 @@ def stated_by_customer(d: FieldDef, value, customer_texts: list[str]) -> bool:
         return str(value) in joined
     if d.type == "multi_choice":
         return all(_fold(v) in _fold(joined) for v in value)
-    return _fold(value) in _fold(joined)
+    if _fold(value) in _fold(joined):
+        return True
+    if d.type == "text":
+        # The assistant tidies free text: "a silk saree for my sister's
+        # wedding" is saved as "silk saree for sister's wedding". Those are
+        # still her words. Every word saved must be one she wrote, so a word
+        # she never used ("Kanchipuram") still marks it the assistant's.
+        said = set(_words(joined))
+        saved = _words(value)
+        return bool(saved) and all(w in said for w in saved)
+    return False
+
+
+# Splits on spaces and punctuation only, so Tamil words, whose vowel signs
+# are not letters to Python, stay whole.
+_WORD_SPLIT = re.compile(r"[\s.,!?;:\"“”()\[\]{}/\\|*_~-]+")
+
+
+def _words(text) -> list[str]:
+    return [w.strip("'‘’") for w in _WORD_SPLIT.split(_fold(text)) if w.strip("'‘’")]
 
 
 def _present(v) -> bool:

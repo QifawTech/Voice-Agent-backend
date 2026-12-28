@@ -2,6 +2,9 @@
 # Core
 fastapi==0.115.12
 uvicorn[standard]==0.34.3
+# File uploads (catalogue photos and PDFs). FastAPI refuses to start an upload
+# route without it.
+python-multipart==0.0.27
 
 # Database
 sqlalchemy[asyncio]==2.0.41

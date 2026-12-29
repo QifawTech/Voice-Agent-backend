@@ -57,6 +57,7 @@ from app.services.whatsapp_approvals import (
 )
 from app.services.whatsapp_preferences import allow_marketing
 from app.services.whatsapp_resolver import resolve_template
+from app.config import get_settings
 
 logger = get_logger(__name__)
 
@@ -244,7 +245,7 @@ class WhatsAppChannel:
         }
 
         url = (
-            f"https://graph.facebook.com/{wa.api_version}"
+            f"{get_settings().WHATSAPP_GRAPH_BASE_URL}/{wa.api_version}"
             f"/{wa.phone_number_id}/messages"
         )
         headers = {

@@ -6,7 +6,9 @@ Validates required fields at startup and provides typed access throughout the ap
 """
 
 import os
+import re
 from functools import lru_cache
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -227,6 +229,25 @@ class Settings(BaseSettings):
     # Meta retires versions on a schedule and an unpinned client starts failing
     # on a date nobody chose.
     WHATSAPP_API_VERSION: str = "v21.0"
+
+    # Where WhatsApp's API lives. Only for a full simulation on one machine:
+    # point it at a stand-in Meta server on localhost, and the real API and
+    # sales worker run end to end without messaging anyone. Anything other
+    # than Meta's own address or this machine is refused at startup, so a
+    # typo in production cannot hand customers' messages and the access
+    # token to someone else's server.
+    WHATSAPP_GRAPH_BASE_URL: str = "https://graph.facebook.com"
+
+    @field_validator("WHATSAPP_GRAPH_BASE_URL")
+    @classmethod
+    def _graph_base_is_meta_or_local(cls, v: str) -> str:
+        v = (v or "").strip().rstrip("/") or "https://graph.facebook.com"
+        if v == "https://graph.facebook.com" or re.fullmatch(r"http://(localhost|127\.0\.0\.1)(:\d+)?", v):
+            return v
+        raise ValueError(
+            "WHATSAPP_GRAPH_BASE_URL must be https://graph.facebook.com, or "
+            "http://localhost:<port> for a simulation on this machine."
+        )
 
     # The string Meta echoes back when the webhook is first subscribed. Any
     # value, as long as it matches what is typed into the Meta dashboard.

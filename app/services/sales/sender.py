@@ -36,6 +36,7 @@ import httpx
 
 from app.logger import get_logger
 from app.services.channel_settings import WhatsAppSettings
+from app.config import get_settings
 
 logger = get_logger(__name__)
 
@@ -132,7 +133,7 @@ class MetaCloudSender:
     async def send(
         self, *, wa: WhatsAppSettings, to: str, message: dict, callback_data: str
     ) -> SendOutcome:
-        url = f"https://graph.facebook.com/{wa.api_version}/{wa.phone_number_id}/messages"
+        url = f"{get_settings().WHATSAPP_GRAPH_BASE_URL}/{wa.api_version}/{wa.phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {wa.access_token}",
             "Content-Type": "application/json",
@@ -153,7 +154,7 @@ class MetaCloudSender:
     async def upload_media(
         self, *, wa: WhatsAppSettings, data: bytes, mime_type: str, filename: str
     ) -> UploadOutcome:
-        url = f"https://graph.facebook.com/{wa.api_version}/{wa.phone_number_id}/media"
+        url = f"{get_settings().WHATSAPP_GRAPH_BASE_URL}/{wa.api_version}/{wa.phone_number_id}/media"
         try:
             async with self._client(max(wa.timeout, 30)) as client:
                 response = await client.post(

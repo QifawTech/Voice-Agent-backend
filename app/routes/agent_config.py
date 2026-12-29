@@ -267,7 +267,7 @@ async def _test_whatsapp(resolved) -> ChannelTestResult:
     instead of at 21:00.
     """
     wa = resolved.settings
-    url = f"https://graph.facebook.com/{wa.api_version}/{wa.phone_number_id}"
+    url = f"{get_settings().WHATSAPP_GRAPH_BASE_URL}/{wa.api_version}/{wa.phone_number_id}"
     try:
         async with httpx.AsyncClient(timeout=wa.timeout) as client:
             response = await client.get(

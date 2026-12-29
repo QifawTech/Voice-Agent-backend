@@ -223,7 +223,9 @@ async def sync(
     if not access_token:
         raise SyncError("No WhatsApp access token is set for this agent.")
 
-    url = f"https://graph.facebook.com/{api_version}/{business_account_id}/message_templates"
+    from app.config import get_settings  # in the function, like the others in this file
+
+    url = f"{get_settings().WHATSAPP_GRAPH_BASE_URL}/{api_version}/{business_account_id}/message_templates"
     params = {
         "fields": "id,name,language,status,category,components,rejected_reason,parameter_format",
         "limit": "100",

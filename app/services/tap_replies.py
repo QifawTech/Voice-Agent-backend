@@ -45,6 +45,7 @@ import httpx
 
 from app.logger import get_logger
 from app.services.channel_settings import WhatsAppSettings, resolve
+from app.config import get_settings
 
 logger = get_logger(__name__)
 
@@ -191,7 +192,7 @@ async def send_text(
         "type": "text",
         "text": {"preview_url": False, "body": body},
     }
-    url = f"https://graph.facebook.com/{wa.api_version}/{wa.phone_number_id}/messages"
+    url = f"{get_settings().WHATSAPP_GRAPH_BASE_URL}/{wa.api_version}/{wa.phone_number_id}/messages"
     headers = {
         "Authorization": f"Bearer {wa.access_token}",
         "Content-Type": "application/json",

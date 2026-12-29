@@ -198,6 +198,13 @@ def offering_facts(tool_results: list) -> dict[str, dict]:
     return items
 
 
+def mentions(text: str, name: str) -> bool:
+    """Whether a reply is about this item: at least half the words of its name, and two or more."""
+    nt = _name_tokens(name)
+    hits = len(nt & _tokens(text))
+    return bool(nt) and hits >= min(2, len(nt)) and hits * 2 >= len(nt)
+
+
 def _named(segment: str, items: dict[str, dict]) -> list[dict]:
     """The items a sentence is about: the best match on the words of their names."""
     words = _tokens(segment)

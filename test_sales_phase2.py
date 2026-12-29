@@ -522,12 +522,42 @@ async def test_ai_answers(w: World):
 
 async def test_search_and_answers(w: World):
     print("\n7b. Search: every word first, then some words (said so); answers: synonyms are left to the AI")
-    from app.services.sales.catalog import PARTIAL_MATCH, search_knowledge, search_offerings
+    from app.services.sales.catalog import CLOSE_MATCHES, PARTIAL_MATCH, SOLD_OUT, search_knowledge, search_offerings
 
     async with async_session_factory() as db:
         exact = await search_offerings(db, w.retail.id, keywords="silk saree", now=NOW)
-        check("items matching every word come alone", exact.items and all("silk" in i["name"].lower() for i in exact.items)
-              and exact.note == "", [i["name"] for i in exact.items])
+        check("items matching every word are the answer", exact.items and all("silk" in i["name"].lower() for i in exact.items),
+              [i["name"] for i in exact.items])
+        check("a cotton saree is never among them: only a close match, marked as lacking 'silk'",
+              all("silk" not in c["name"].lower() and c["missing_words"] == ["silk"] for c in exact.close)
+              and exact.note == CLOSE_MATCHES, [(c["name"], c["missing_words"]) for c in exact.close])
+
+        # Found in Test chat: "silk saree for my sister's wedding, under 5000"
+        # matched only one saree, and the AI said it was the only one under
+        # budget. Others that fit the budget now come back as close matches.
+        narrow = await search_offerings(db, w.retail.id, keywords="maroon silk saree", max_price=5000, now=NOW)
+        close = {c["name"]: c["missing_words"] for c in narrow.close}
+        check("one word too many: the answer is the maroon saree only",
+              [i["name"] for i in narrow.items] == ["Kanchipuram silk saree, maroon"], [i["name"] for i in narrow.items])
+        check("and the peacock blue under the same budget is a close match, lacking only 'maroon'",
+              close.get("Soft silk saree, peacock blue") == ["maroon"], close)
+        check("close matches keep the budget and stock rules (no bridal at 18,500, no sold-out mustard)",
+              not any("Bridal" in n or "mustard" in n for n in close), close)
+
+        # Found in Test chat: a sold-out saree was hidden, so the AI called it "not listed".
+        gone = await search_offerings(db, w.retail.id, keywords="mustard cotton saree", now=NOW)
+        check("a sold-out item that matches comes back as sold out, with a note to say so",
+              [g["name"] for g in gone.sold_out] == ["Cotton saree, mustard"]
+              and gone.sold_out[0]["availability"] == "out of stock" and SOLD_OUT in gone.note,
+              ([g["name"] for g in gone.sold_out], gone.note))
+        check("it is never offered as an answer", all("mustard" not in i["name"] for i in gone.items),
+              [i["name"] for i in gone.items])
+        pricey = await search_offerings(db, w.retail.id, keywords="mustard", min_price=5000, now=NOW)
+        check("sold out is said whatever the budget (she asked for it by name)",
+              [g["name"] for g in pricey.sold_out] == ["Cotton saree, mustard"], pricey.note)
+        only = await search_offerings(db, w.retail.id, keywords="mustard", now=NOW)
+        check("only a sold-out item matches: the sold-out note, not 'do not suggest'",
+              only.items == [] and only.note == SOLD_OUT and len(only.sold_out) == 1, only.note)
         partial = await search_offerings(db, w.retail.id, keywords="linen saree", now=NOW)
         check("no exact match: items matching some words, with a note to say so", partial.items
               and partial.note == PARTIAL_MATCH)

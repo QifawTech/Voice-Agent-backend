@@ -44,6 +44,9 @@ class TurnEffects:
     """What the AI asked for during one turn. Applied later, under the lock."""
 
     offerings: dict[str, dict] = field(default_factory=dict)  # id -> fact, in first-seen order
+    # Close matches a search showed beside its answer. Kept apart so the
+    # facts stored with a reply are only the items it is about.
+    also_seen: dict[str, dict] = field(default_factory=dict)
     knowledge: list[dict] = field(default_factory=list)
     tool_results: list = field(default_factory=list)
     media_ids: list[str] = field(default_factory=list)
@@ -93,7 +96,9 @@ class SalesTools:
                 "customer wrote in another language. Budgets compare with the final price after offers. "
                 f"Attributes you can filter on: {attrs}.",
                 {
-                    "keywords": {"type": "string", "description": "Words describing what they want."},
+                    "keywords": {"type": "string", "description": (
+                        "Words for what the item is: its type, material, colour or pattern. "
+                        "Leave out the occasion and who it is for (wedding, gift, sister).")},
                     "kind": {"type": "string", "description": f"One of: {kinds}."},
                     "category": {"type": "string"},
                     "max_budget": {"type": "number", "description": "Highest final price, in the business's currency."},
@@ -195,8 +200,15 @@ class SalesTools:
             min_price=args.get("min_budget"), max_price=args.get("max_budget"),
             attributes=attrs or None, now=self._now, campaign=self._campaign,
         )
-        self._remember(res.items)
+        self._remember(res.items + res.sold_out)
+        for item in res.close:
+            if item["id"] not in self.effects.offerings:
+                self.effects.also_seen[item["id"]] = item
         out: dict = {"results": res.items}
+        if res.close:
+            out["close_matches"] = res.close
+        if res.sold_out:
+            out["sold_out"] = res.sold_out
         if res.note:
             out["note"] = res.note
         return out

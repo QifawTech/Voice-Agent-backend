@@ -67,6 +67,7 @@ from app.models.sales import (
     SalesSettings,
 )
 from app.services.sales import automation, campaigns, catalog, consent, leads, memory, notify, templates
+from app.services.sales.guard import mentions
 from app.services.sales.ai import get_llm, run_turn
 from app.services.sales.config import SalesConfig, read_config, render
 from app.services.sales.decision import ChatState, Incoming, TappedButton, decide, is_stop
@@ -549,6 +550,11 @@ async def _awaiting(db, conversation_id, *, lock: bool = False) -> list[SalesMes
     return list((await db.execute(q)).scalars().all())
 
 
+def _all_seen(effects) -> dict[str, dict]:
+    # A close match the AI mentions has a price too, so it is re-checked as well.
+    return {**effects.also_seen, **effects.offerings}
+
+
 async def _stale_facts(db, agent_id, offerings: dict[str, dict], now, campaign=None) -> list[str]:
     """Items whose price or availability changed since the AI looked them up."""
     if not offerings:
@@ -631,7 +637,7 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
                 again = max(now, datetime.now(timezone.utc))
                 ctx_again = await campaigns.context_for(db, agent_id, conversation.campaign_id, again,
                                                         objective_labels=cfg.objective_labels())
-                changed = await _stale_facts(db, agent_id, result.effects.offerings, again, ctx_again)
+                changed = await _stale_facts(db, agent_id, _all_seen(result.effects), again, ctx_again)
                 if changed and report.ai_runs < 2:
                     logger.info("sales_ai_prices_changed_rerun", items=changed)
                     return True
@@ -701,7 +707,7 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
         check_at = max(now, datetime.now(timezone.utc))
         ctx_now = await campaigns.context_for(db, agent.id, conversation.campaign_id, check_at,
                                               objective_labels=cfg.objective_labels())
-        changed = (await _stale_facts(db, agent.id, result.effects.offerings, check_at, ctx_now)
+        changed = (await _stale_facts(db, agent.id, _all_seen(result.effects), check_at, ctx_now)
                    if result and result.text else [])
         if ctx_now is None and conversation.campaign_id is not None:
             conversation.campaign_id = None  # it ended, was paused or archived meanwhile
@@ -715,7 +721,8 @@ async def _answer_with_ai(session_factory, conversation_id, *, redis, llm, now, 
                             "ai_unavailable")
         elif result.text and not changed:
             effects = result.effects
-            facts = {"offerings": list(effects.offerings.values()),
+            mentioned = [f for f in effects.also_seen.values() if mentions(result.text, f.get("name") or "")]
+            facts = {"offerings": [*effects.offerings.values(), *mentioned],
                      "knowledge": [k.get("title") for k in effects.knowledge]}
             if await queue_message(db, wire={"type": "text", "text": {"preview_url": False, "body": result.text}},
                                    kind="text", body=result.text, sender="ai", dedupe_key=f"ai:{anchor_id}",

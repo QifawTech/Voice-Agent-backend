@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -167,6 +168,22 @@ def offering_fact(o: SalesOffering, q: Quote, *, detail: bool = False) -> dict:
 class SearchResult:
     items: list[dict] = field(default_factory=list)
     note: str = ""
+    # Items that fit the filters but miss some of the words, each with the
+    # words it lacks, so the AI can judge whether those words matter.
+    close: list[dict] = field(default_factory=list)
+    # Items that match but cannot be bought now, so the AI says "sold out"
+    # instead of "we don't have that".
+    sold_out: list[dict] = field(default_factory=list)
+
+
+MAX_CLOSE = 3
+_TOKEN = re.compile(r"\w+")
+
+
+def _missing_words(o: SalesOffering, words: list[str]) -> list[str]:
+    # The same prefix rule the database search uses ("silk" matches "silks").
+    tokens = set(_TOKEN.findall(offering_search_text(o).casefold()))
+    return [w for w in words if not any(t.startswith(w) for t in tokens)]
 
 
 def _attr_matches(attrs: dict, wanted: dict) -> bool:
@@ -185,6 +202,10 @@ def _attr_matches(attrs: dict, wanted: dict) -> bool:
     return True
 
 
+def _can_buy(o: SalesOffering) -> bool:
+    return bool(o.is_available) and (o.stock_qty is None or o.stock_qty > 0)
+
+
 async def search_offerings(
     db,
     agent_id,
@@ -200,68 +221,117 @@ async def search_offerings(
     limit: int = MAX_RESULTS,
     campaign=None,
 ) -> SearchResult:
-    base = select(SalesOffering).where(SalesOffering.agent_id == agent_id,
-                                       SalesOffering.is_active.is_(True))
+    every = select(SalesOffering).where(SalesOffering.agent_id == agent_id,
+                                        SalesOffering.is_active.is_(True))
     if kind:
-        base = base.where(func.lower(SalesOffering.kind) == kind.casefold())
+        every = every.where(func.lower(SalesOffering.kind) == kind.casefold())
     if category:
-        base = base.where(SalesOffering.category.ilike(f"%{category}%"))
+        every = every.where(SalesOffering.category.ilike(f"%{category}%"))
+    base = every
     if not include_unavailable:
         base = base.where(SalesOffering.is_available.is_(True),
                           (SalesOffering.stock_qty.is_(None)) | (SalesOffering.stock_qty > 0))
 
     # The problem: "silk saree under 5000" must not offer a cotton saree just
     # because it shares the word "saree". So items matching EVERY word come
-    # first and, if there are any, they are the only answer. Only when none
+    # first and, if there are any, they are the answer. Only when none
     # match every word does the search widen to items matching SOME of the
     # words, and the result says so, so the assistant can say "not exactly,
     # but...". Filters (budget, attributes, stock) apply at every step.
+    #
+    # Two more problems, found in a real test chat:
+    # - "silk saree for my sister's wedding" matched only the saree whose
+    #   description says "wedding", and the AI told the customer it was the
+    #   only one under her budget. So items that fit every filter but miss a
+    #   word come back too, apart from the answer, with the missing words.
+    # - A sold-out saree was hidden, so the AI said it was "not listed". So
+    #   items that match but cannot be bought come back, marked sold out.
     offers = await live_offers(db, agent_id, campaign)
     lo = _dec(min_price)
     hi = _dec(max_price)
     cap = max(1, min(limit, MAX_RESULTS))
 
-    def keep(rows) -> list[dict]:
-        items = []
+    def fits(o) -> Quote | None:
+        if attributes and not _attr_matches(o.attributes, attributes):
+            return None
+        q = quote_for(o, offers, now)
+        if lo is not None or hi is not None:
+            if q.final is None:
+                return None  # no saved price: cannot be said to fit a budget
+            if lo is not None and q.final < lo:
+                return None
+            if hi is not None and q.final > hi:
+                return None
+        return q
+
+    def keep(rows, n: int = cap, skip: set | None = None) -> tuple[list[dict], list]:
+        items, kept = [], []
         for o in rows:
-            if attributes and not _attr_matches(o.attributes, attributes):
+            if skip and o.id in skip:
                 continue
-            q = quote_for(o, offers, now)
-            if lo is not None or hi is not None:
-                if q.final is None:
-                    continue  # no saved price: cannot be said to fit a budget
-                if lo is not None and q.final < lo:
-                    continue
-                if hi is not None and q.final > hi:
-                    continue
+            q = fits(o)
+            if q is None:
+                continue
             items.append(offering_fact(o, q))
-            if len(items) >= cap:
+            kept.append(o)
+            if len(items) >= n:
                 break
-        return items
+        return items, kept
+
+    async def sold_out(match) -> list[dict]:
+        # Whatever its price: she asked for it by name, and "sold out" is the
+        # truth even when it is above her budget. "Not sold here" is not.
+        if include_unavailable:
+            return []
+        rows = (await db.execute(every.where(match).limit(200))).scalars().all()
+        out = []
+        for o in rows:
+            if _can_buy(o) or (attributes and not _attr_matches(o.attributes, attributes)):
+                continue
+            out.append(offering_fact(o, quote_for(o, offers, now)))
+            if len(out) >= MAX_CLOSE:
+                break
+        return out
 
     words = _keywords(keywords)
     if not words:
-        items = keep((await db.execute(base.order_by(SalesOffering.name).limit(200))).scalars().all())
+        items, _ = keep((await db.execute(base.order_by(SalesOffering.name).limit(200))).scalars().all())
         return SearchResult(items, "" if items else NOTHING_MATCHES)
 
-    match, rank = _fts_and(SalesOffering.search, words)
-    items = keep((await db.execute(base.where(match).order_by(rank.desc()).limit(200))).scalars().all())
+    match_all, rank = _fts_and(SalesOffering.search, words)
+    items, kept = keep((await db.execute(base.where(match_all).order_by(rank.desc()).limit(200))).scalars().all())
+    match_any, rank_any = _fts_or(SalesOffering.search, words)
     if items:
-        return SearchResult(items, "")
-    match, rank = _fts_or(SalesOffering.search, words)
-    rows = (await db.execute(base.where(match).order_by(rank.desc()).limit(200))).scalars().all()
+        close: list[dict] = []
+        if len(words) > 1:
+            rows = (await db.execute(base.where(match_any).order_by(rank_any.desc()).limit(200))).scalars().all()
+            facts, objs = keep(rows, MAX_CLOSE, skip={o.id for o in kept})
+            for fact, o in zip(facts, objs):
+                close.append({**fact, "missing_words": _missing_words(o, words)})
+        return SearchResult(items, CLOSE_MATCHES if close else "", close=close)
+
+    gone = await sold_out(match_all)
+    rows = (await db.execute(base.where(match_any).order_by(rank_any.desc()).limit(200))).scalars().all()
     if not rows:
         likes = [SalesOffering.search_text.ilike(f"%{w}%") for w in words]
         rows = (await db.execute(base.where(or_(*likes)).limit(200))).scalars().all()
-    items = keep(rows)
+    items, _ = keep(rows)
     if items:
-        return SearchResult(items, PARTIAL_MATCH)
+        return SearchResult(items, PARTIAL_MATCH + (" " + SOLD_OUT if gone else ""), sold_out=gone)
+    if gone:
+        return SearchResult([], SOLD_OUT, sold_out=gone)
     return SearchResult([], NOTHING_MATCHES)
 
 
 NOTHING_MATCHES = "Nothing in this business's saved catalogue matches. Do not suggest items that are not listed."
 PARTIAL_MATCH = ("Nothing matches every word the customer used. These match only some of them: say so "
                  "plainly before suggesting them.")
+CLOSE_MATCHES = ("'results' match every word. 'close_matches' fit the same budget and filters but lack "
+                 "the words in 'missing_words'. If a missing word is not essential to what the customer "
+                 "wants (an occasion, who it is for), offer them too and say how they differ. Never say "
+                 "the results are the only ones, or count them, while close matches exist.")
+SOLD_OUT = ("The items in 'sold_out' are in the catalogue but cannot be bought right now. Say they are "
+            "sold out or unavailable at the moment, never that they are not listed or not sold here.")
 
 
 def _dec(value) -> Decimal | None:

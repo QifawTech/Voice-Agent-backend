@@ -28,6 +28,8 @@ loop over the same client, so restaurant behaviour cannot change.
 
 from __future__ import annotations
 
+import re
+
 import asyncio
 import json
 from dataclasses import dataclass, field
@@ -87,7 +89,8 @@ def sales_prompt(cfg: SalesConfig, *, customer_name: str | None, extra_instructi
         f"You are the WhatsApp assistant of {b.name or 'this business'}"
         + (f", a {b.category}" if b.category else "") + ".",
         f"Tone: {cfg.tone}. Write like a helpful person on WhatsApp: short, warm, plain. "
-        "No markdown headings or tables; short lists are fine.",
+        "No markdown headings or tables; short lists are fine. WhatsApp formatting only: "
+        "*bold* with one star, _italic_ with underscores, never **double stars**.",
         "Reply in the language and script the customer writes in (Tamil, Tanglish, English, "
         f"Hindi...). The business serves: {', '.join(cfg.languages)}.",
         f"What it offers: {', '.join(cfg.offering_kinds)}. Only discuss this business and what it offers.",
@@ -196,6 +199,28 @@ async def _loop(llm: LLM, tools: SalesTools, messages: list[dict], usage: dict) 
     return _answer(result)
 
 
+# The problem: the AI writes chat-app markdown ("**Price:** INR 4,800").
+# WhatsApp bolds with ONE star, so the customer saw the stars themselves.
+# The prompt asks for WhatsApp style; this makes sure, before anything is sent.
+_MD_BOLD_ITALIC = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")
+_MD_BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_MD_BOLD_UNDERSCORE = re.compile(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)")
+_MD_STRIKE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_MD_HEADING = re.compile(r"^[ \t]*#{1,6}[ \t]+(.+?)[ \t#]*$", re.MULTILINE)
+_MD_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+
+
+def whatsapp_text(text: str) -> str:
+    """Markdown to WhatsApp formatting: **b** -> *b*, # Title -> *Title*, [x](url) -> x: url."""
+    text = _MD_LINK.sub(lambda m: m.group(2) if m.group(1) == m.group(2) else f"{m.group(1)}: {m.group(2)}", text)
+    text = _MD_HEADING.sub(lambda m: f"*{m.group(1).strip('*').strip()}*", text)
+    text = _MD_BOLD_ITALIC.sub(r"*_\1_*", text)
+    text = _MD_BOLD.sub(r"*\1*", text)
+    text = _MD_BOLD_UNDERSCORE.sub(r"*\1*", text)
+    text = _MD_STRIKE.sub(r"~\1~", text)
+    return text
+
+
 async def run_turn(
     *,
     llm: LLM,
@@ -243,6 +268,7 @@ async def run_turn(
         if not text:
             result.error = "The AI gave no answer."
             break
+        text = whatsapp_text(text)
         g = check_reply(
             text,
             allowed_sources=[*tools.effects.tool_results, *customer_texts, *owner_texts,

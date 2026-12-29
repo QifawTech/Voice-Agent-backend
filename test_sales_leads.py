@@ -1328,6 +1328,25 @@ async def test_owner_word(w: World):
           [(m.sender, m.body) for m in new])
 
 
+async def test_whatsapp_bold(w: World):
+    print("\n6c. Bold the WhatsApp way: one star, so customers never see '**'")
+    # Found in a full simulation: replies said "**Price:** INR 4,800", and
+    # WhatsApp showed the stars, because it bolds with a single star.
+    chat = Chat(w, "retail", "6103", name="Anitha")
+    await chat.send("Hi")
+    llm = ScriptLLM(plain("## Our sarees\n**Kanchipuram silk** is our best seller. ***Which colour*** do you like?"))
+    _, new = await chat.send("What do you have?", llm=llm)
+    body = next((m.body for m in new if m.sender == "ai"), "") or ""
+    check("double stars become one, a heading becomes a bold line",
+          "**" not in body and "*Our sarees*" in body and "*Kanchipuram silk*" in body, body)
+    check("the AI is told to write WhatsApp formatting",
+          llm.calls and "never **double stars**" in llm.calls[0][0]["content"])
+    check("text that is not markdown is left alone",
+          ai_mod.whatsapp_text("Already *bold*, and 2*3 = 6") == "Already *bold*, and 2*3 = 6")
+    check("a markdown link becomes the words and the address",
+          ai_mod.whatsapp_text("See [our shop](https://example.in/shop)") == "See our shop: https://example.in/shop")
+
+
 async def test_tidied_words(w: World):
     print("\n2b. The assistant tidies her words: still hers, so the lead still moves on")
     # Found by hand in Test chat: she wrote "for my sister's wedding", the AI
@@ -1360,7 +1379,7 @@ async def main() -> int:
     await w.setup()
     try:
         for t in (test_opening, test_capture, test_tidied_words, test_no_confirmations, test_stages, test_escalations,
-                  test_takeover, test_owner_word, test_manual, test_inbox, test_isolation, test_backfill, test_analytics,
+                  test_takeover, test_owner_word, test_whatsapp_bold, test_manual, test_inbox, test_isolation, test_backfill, test_analytics,
                   test_pipelines, test_no_wasted_ai, test_concurrency, test_export_overview):
             try:
                 await t(w)

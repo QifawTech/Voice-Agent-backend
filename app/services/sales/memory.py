@@ -45,7 +45,9 @@ logger = get_logger(__name__)
 
 RECENT_MESSAGES = 20
 CACHE_TTL_SECONDS = 24 * 3600
-_KEY = "sales:ctx:{agent}:{conversation}"
+# "ctx2": the owner's messages became the owner's own lines (see render_one);
+# a context cached in the old shape would still show them as the AI's.
+_KEY = "sales:ctx2:{agent}:{conversation}"
 
 
 def cache_key(agent_id, conversation_id) -> str:
@@ -60,6 +62,10 @@ async def forget(redis, agent_id, conversation_id) -> None:
         await redis.delete(cache_key(agent_id, conversation_id))
     except Exception as exc:  # noqa: BLE001 — the cache is only a shortcut
         logger.warning("sales_context_cache_forget_failed", error=str(exc))
+
+
+OWNER_WROTE = ("The owner (a person at the business, not you) wrote to the customer. It is the business's "
+               "own word and it stands: ")
 
 
 def _customer_line(m: SalesMessage) -> str:
@@ -88,8 +94,6 @@ def _business_line(m: SalesMessage) -> str:
         parts.append("[Its date is only what the customer asked for; the business has not confirmed it]")
     if p.get("saved_message_name"):
         parts.append(f"[Sent saved message “{p['saved_message_name']}”]")
-    elif m.sender == "human":
-        parts.append("[The owner replied]")
     if p.get("media"):
         parts.append(f"[Sent {p['media'].get('kind', 'file')}: {p['media'].get('filename', '')}]")
     if m.body:
@@ -121,6 +125,13 @@ def render_one(m: SalesMessage) -> list[dict]:
         return [{"role": "user", "content": _customer_line(m)}]
     if m.status in (OUT_FAILED, OUT_CANCELLED):
         return []  # never reached the customer
+    if m.sender == "human":
+        # The problem: shown as the assistant's own line, the owner's "10% off
+        # for two" read to the AI as something IT had said without a lookup,
+        # and its rules made it "correct my last message" to the customer.
+        # So the owner speaks as the owner: a note the AI cannot take for
+        # its own words.
+        return [{"role": "system", "content": OWNER_WROTE + _business_line(m)}]
     out = [{"role": "assistant", "content": m.body if m.sender == "ai" else _business_line(m)}]
     note = _facts_note(m) if m.sender == "ai" else None
     if note:
@@ -130,7 +141,10 @@ def render_one(m: SalesMessage) -> list[dict]:
 
 def _entry(m: SalesMessage) -> dict:
     names = [i.get("name") for i in ((m.payload or {}).get("facts") or {}).get("offerings") or [] if i.get("name")]
-    return {"at": m.created_at.isoformat(), "lines": render_one(m), "items": names}
+    entry = {"at": m.created_at.isoformat(), "lines": render_one(m), "items": names}
+    if m.direction == "out" and m.sender == "human" and m.body and m.status not in (OUT_FAILED, OUT_CANCELLED):
+        entry["owner_text"] = m.body
+    return entry
 
 
 def render_history(rows: list[SalesMessage]) -> list[dict]:
@@ -262,6 +276,9 @@ async def load_context(db, redis, agent_id, conversation_id) -> tuple[dict, str]
     context = {
         "summary": _summary(state["older_count"], state["older_items"], lead_lines),
         "messages": [line for e in state["entries"] for line in e["lines"]],
+        # What the owner wrote in the recent chat: the guard lets the AI repeat
+        # an offer the owner made ("10% off, as Lakshmi said").
+        "owner_texts": [e["owner_text"] for e in state["entries"] if e.get("owner_text")],
         "date_confirmed": leads.date_confirmed(cfg, lead),
     }
     return context, source

@@ -73,6 +73,7 @@ from app.models.sales import (  # noqa: E402
 from app.services.channel_settings import apply_update  # noqa: E402
 from app.services.sales import ai as ai_mod  # noqa: E402
 from app.services.sales import leads  # noqa: E402
+from app.services.sales import memory  # noqa: E402
 from app.services.sales.config import load_preset  # noqa: E402
 from app.services.sales.inbound import ingest_change  # noqa: E402
 from app.services.sales.notify import RecordingNotifier  # noqa: E402
@@ -649,7 +650,9 @@ async def test_takeover(w: World):
     _, new = await chat.send("so two sarees then?", llm=llm)
     seen = json.dumps(llm.calls[0], ensure_ascii=False) if llm.calls else ""
     check("after resuming, the assistant reads what the owner said during the takeover",
-          "[The owner replied]" in seen and "5% extra off on two sarees" in seen, seen[-400:])
+          any(m.get("role") == "system" and m["content"].startswith(memory.OWNER_WROTE)
+              and "5% extra off on two sarees" in m["content"] for m in (llm.calls[0] if llm.calls else [])),
+          seen[-400:])
     check("and its withdrawn reply is not in its memory", "(automatic)" not in seen)
     acts = [a.kind for a in await chat.activities()]
     check("takeover and resume are in the lead's history", "taken_over" in acts and "resumed" in acts, acts)
@@ -1273,6 +1276,58 @@ async def test_export_overview(w: World):
     check("Overview: every section has a written definition", set(ov["definitions"]) >= {"attention", "open_leads_now"})
 
 
+async def test_owner_word(w: World):
+    print("\n6b. What the owner wrote stands: the assistant never takes it back")
+    # Found in a full simulation: the owner offered Kavitha 10% for two
+    # sarees, handed the chat back, and the assistant wrote "I also need to
+    # correct my last message. I can't confirm the 10%". The reply was also
+    # cut off mid-sentence by the length limit, and sent like that.
+    chat = Chat(w, "retail", "6101", name="Kavitha")
+    await chat.send("Hi")
+    async with w.http() as http:
+        await http.post(f"{w.r()}/inbox/{chat.conversation_id}/takeover")
+        await http.post(f"{w.r()}/inbox/{chat.conversation_id}/messages", json={
+            "kind": "text", "text": "Hi Kavitha, Lakshmi here. For two sarees I can do 10% off.",
+            "client_id": "click-6101"})
+        await http.post(f"{w.r()}/inbox/{chat.conversation_id}/resume")
+    await chat.process(ScriptLLM())  # sends the owner's queued reply
+    llm = ScriptLLM(plain("Yes, the 10% off for two sarees that Lakshmi offered stands. "
+                          "The team will help with the rest."))
+    _, new = await chat.send("Is that offer still ok?", llm=llm)
+    seen = llm.calls[0] if llm.calls else []
+    owner_lines = [m for m in seen if m.get("role") == "system" and "Lakshmi here" in (m.get("content") or "")]
+    as_own = [m for m in seen if m.get("role") == "assistant" and "Lakshmi here" in (m.get("content") or "")]
+    check("the owner's message reaches the AI as the owner's, never as its own line",
+          owner_lines and not as_own and owner_lines[0]["content"].startswith(memory.OWNER_WROTE),
+          [(m.get("role"), (m.get("content") or "")[:60]) for m in seen])
+    check("the AI is told the owner's word stands and must not be taken back",
+          seen and "never withdraw, correct, doubt" in seen[0]["content"])
+    check("repeating the owner's 10% passes the check and is sent (the customer never wrote 10)",
+          any(m.sender == "ai" and "10%" in (m.body or "") for m in new), [(m.sender, m.body) for m in new])
+
+    # A reply cut off by the length limit is never sent half-finished.
+    cut = {"content": "We have many sarees. First, the Kanchipuram silk in maroon, which", "finish_reason": "length",
+           "usage": {"total_tokens": 700}, "tool_calls": []}
+    other = Chat(w, "retail", "6102", name="Revathi")
+    await other.send("Hi")
+    llm = ScriptLLM(lambda messages, tools: cut)
+    _, new = await other.send("Tell me about every saree you have", llm=llm)
+    escs = await other.escalations()
+    check("cut off twice: nothing half-finished is sent, only the fallback",
+          not any(m.sender == "ai" for m in new) and any(m.sender == "system" for m in new),
+          [(m.sender, m.body) for m in new])
+    check("it was asked once more, told to keep it short",
+          len(llm.calls) == 2 and any(m.get("content") == ai_mod.CUT_OFF_WARNING for m in llm.calls[1]),
+          len(llm.calls))
+    check("and the owner is asked, with the reason", any("cut off" in (e.reason or "") for e in escs),
+          [e.reason for e in escs])
+    replies = iter([cut, say("We have three silk sarees. Which colour do you like?")])
+    _, new = await other.send("ok, just the silk ones", llm=ScriptLLM(lambda messages, tools: next(replies)))
+    check("cut off once, then a short answer: the short answer is sent",
+          [m.body for m in new if m.sender == "ai"] == ["We have three silk sarees. Which colour do you like?"],
+          [(m.sender, m.body) for m in new])
+
+
 async def test_tidied_words(w: World):
     print("\n2b. The assistant tidies her words: still hers, so the lead still moves on")
     # Found by hand in Test chat: she wrote "for my sister's wedding", the AI
@@ -1305,7 +1360,7 @@ async def main() -> int:
     await w.setup()
     try:
         for t in (test_opening, test_capture, test_tidied_words, test_no_confirmations, test_stages, test_escalations,
-                  test_takeover, test_manual, test_inbox, test_isolation, test_backfill, test_analytics,
+                  test_takeover, test_owner_word, test_manual, test_inbox, test_isolation, test_backfill, test_analytics,
                   test_pipelines, test_no_wasted_ai, test_concurrency, test_export_overview):
             try:
                 await t(w)
